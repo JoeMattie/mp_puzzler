@@ -54,7 +54,7 @@ export interface ServerToClientEvents {
   'piece:grabbed': (data: { pieceIndex: number; lockGroup: number[]; byPlayer: string }) => void;
   'piece:moved': (data: { pieceIndex: number; x: number; y: number; byPlayer: string }) => void;
   'piece:rotated': (data: { pieceIndex: number; rotation: number; byPlayer: string }) => void;
-  'piece:dropped': (data: { pieceIndex: number; x: number; y: number; rotation: number; snapped: boolean; newLockGroup: number[] | null }) => void;
+  'piece:dropped': (data: { pieceIndex: number; x: number; y: number; rotation: number; snapped: boolean; newLockGroup: number[] | null; inPanel: boolean; panelOrder: number | null }) => void;
   'piece:snapped': (data: { edges: string[]; lockGroup: number[] }) => void;
   'cursor:moved': (data: { playerId: string; displayName: string; x: number; y: number }) => void;
   'reaction:received': (data: { playerId: string; emoji: string; x: number; y: number }) => void;
@@ -68,7 +68,7 @@ export interface ClientToServerEvents {
   'piece:grab': (data: { pieceIndex: number }) => void;
   'piece:move': (data: { pieceIndex: number; x: number; y: number }) => void;
   'piece:rotate': (data: { pieceIndex: number; rotation: number }) => void;
-  'piece:drop': (data: { pieceIndex: number; x: number; y: number; rotation: number }, callback: (response: { error?: string; x?: number; y?: number; rotation?: number; snapped?: boolean; edges?: string[] }) => void) => void;
+  'piece:drop': (data: { pieceIndex: number; x: number; y: number; rotation: number; inPanel: boolean }, callback: (response: { error?: string; x?: number; y?: number; rotation?: number; snapped?: boolean; edges?: string[]; lockGroup?: number[] }) => void) => void;
   'piece:panel': (data: { pieceIndex: number; panelOrder: number }) => void;
   'cursor:move': (data: { x: number; y: number }) => void;
   'reaction:send': (data: { emoji: string; x: number; y: number }) => void;

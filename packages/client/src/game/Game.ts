@@ -24,6 +24,7 @@ export class Game {
   // State
   private pieces: Map<number, Sprite> = new Map();
   private pieceInTray: Map<number, boolean> = new Map();
+  private pieceLockGroups: Map<number, number | null> = new Map();
   private spriteSheet: GeneratedSpriteSheet | null = null;
   private stencil: Stencil | null = null;
   public cursors: Map<string, { sprite: Container; label: Text }> = new Map();
@@ -42,6 +43,8 @@ export class Game {
   private draggedPiece: Sprite | null = null;
   private dragOffset = { x: 0, y: 0 };
   private dragStartedInTray = false;
+  private draggedLockGroup: number[] = [];
+  private lockGroupOffsets: Map<number, { x: number; y: number }> = new Map();
 
   // Debug state
   private debugMode = false;
@@ -51,6 +54,8 @@ export class Game {
   private rotatingPiece: Sprite | null = null;
   private rotationStartX = 0;
   private rotationStartAngle = 0;
+  private rotatingLockGroup: number[] = [];
+  private rotationGroupOffsets: Map<number, { x: number; y: number; angle: number }> = new Map();
 
   // Board interaction state
   private isPanning = false;
@@ -64,7 +69,7 @@ export class Game {
   // Event handlers
   private onPieceGrab?: (pieceIndex: number) => void;
   private onPieceMove?: (pieceIndex: number, x: number, y: number) => void;
-  private onPieceDrop?: (pieceIndex: number, x: number, y: number, rotation: number) => void;
+  private onPieceDrop?: (pieceIndex: number, x: number, y: number, rotation: number, inPanel: boolean) => void;
   private onPieceRotate?: (pieceIndex: number, rotation: number) => void;
 
   // Lifecycle
@@ -222,6 +227,7 @@ export class Game {
       this.setupPieceDrag(sprite);
 
       this.pieces.set(frame.pieceIndex, sprite);
+      this.pieceLockGroups.set(frame.pieceIndex, pieceState.lockGroup);
 
       // Position and add to correct container
       if (pieceState.inPanel) {
@@ -291,6 +297,37 @@ export class Game {
 
     // Get all neighbor indices from this piece's edges
     return piece.edges.map(e => e.neighborIndex).filter(idx => idx !== -1);
+  }
+
+  /**
+   * Get all pieces in the same lock group as the given piece
+   */
+  private getPiecesInLockGroup(pieceIndex: number): number[] {
+    const lockGroupId = this.pieceLockGroups.get(pieceIndex);
+
+    // If no lock group, piece is alone
+    if (lockGroupId === null || lockGroupId === undefined) {
+      return [pieceIndex];
+    }
+
+    // Find all pieces with same lock group ID
+    const groupPieces: number[] = [];
+    for (const [idx, groupId] of this.pieceLockGroups) {
+      if (groupId === lockGroupId) {
+        groupPieces.push(idx);
+      }
+    }
+
+    return groupPieces;
+  }
+
+  /**
+   * Update lock group membership for pieces
+   */
+  private updateLockGroup(pieceIndices: number[], lockGroupId: number | null) {
+    for (const idx of pieceIndices) {
+      this.pieceLockGroups.set(idx, lockGroupId);
+    }
   }
 
   private drawPuzzleOutline() {
@@ -378,8 +415,26 @@ export class Game {
       this.dragOffset.x = localPos.x - sprite.x;
       this.dragOffset.y = localPos.y - sprite.y;
 
+      // Get lock group and calculate offsets for all pieces
+      this.draggedLockGroup = this.getPiecesInLockGroup(pieceIndex);
+      this.lockGroupOffsets.clear();
+
+      for (const groupPieceIndex of this.draggedLockGroup) {
+        const groupSprite = this.pieces.get(groupPieceIndex);
+        if (groupSprite && groupPieceIndex !== pieceIndex) {
+          // Calculate offset relative to the grabbed piece
+          this.lockGroupOffsets.set(groupPieceIndex, {
+            x: groupSprite.x - sprite.x,
+            y: groupSprite.y - sprite.y,
+          });
+          // Raise z-index for all pieces in group
+          groupSprite.zIndex = 1000;
+        }
+      }
+
       console.log('[drag] GRAB piece', pieceIndex, {
         container: inTray ? 'tray' : 'board',
+        lockGroup: this.draggedLockGroup,
         spritePos: { x: sprite.x, y: sprite.y },
         cursorLocal: { x: localPos.x, y: localPos.y },
         dragOffset: { ...this.dragOffset },
@@ -395,25 +450,40 @@ export class Game {
       const inTray = this.pieceInTray.get(pieceIndex);
       const cursorInTray = this.isInTray(e.global.y);
 
-      // If piece is in tray and cursor moves out, transfer to board
+      // If piece is in tray and cursor moves out, transfer entire lock group to board
       if (inTray && !cursorInTray) {
-        this.trayPiecesContainer.removeChild(sprite);
-        this.boardContainer.addChild(sprite);
-        this.pieceInTray.set(pieceIndex, false);
+        // Transfer ALL pieces in lock group to board
+        for (const groupPieceIndex of this.draggedLockGroup) {
+          const groupSprite = this.pieces.get(groupPieceIndex);
+          if (groupSprite && this.pieceInTray.get(groupPieceIndex)) {
+            this.trayPiecesContainer.removeChild(groupSprite);
+            this.boardContainer.addChild(groupSprite);
+            this.pieceInTray.set(groupPieceIndex, false);
+          }
+        }
 
-        // Place piece at cursor position in board space
+        // Place grabbed piece at cursor position in board space
         const boardPos = e.getLocalPosition(this.boardContainer);
         sprite.x = boardPos.x;
         sprite.y = boardPos.y;
+
+        // Update lock group pieces with their offsets
+        for (const groupPieceIndex of this.draggedLockGroup) {
+          if (groupPieceIndex !== pieceIndex) {
+            const groupSprite = this.pieces.get(groupPieceIndex);
+            const offset = this.lockGroupOffsets.get(groupPieceIndex);
+            if (groupSprite && offset) {
+              groupSprite.x = sprite.x + offset.x;
+              groupSprite.y = sprite.y + offset.y;
+            }
+          }
+        }
 
         // Reset drag offset since piece is now at cursor
         this.dragOffset.x = 0;
         this.dragOffset.y = 0;
 
-        console.log('[drag] TRANSFER tray->board piece', pieceIndex, {
-          cursorGlobal: { x: e.global.x, y: e.global.y },
-          newBoardPos: { x: sprite.x, y: sprite.y },
-        });
+        console.log('[drag] TRANSFER tray->board lock group', this.draggedLockGroup);
       }
 
       // Update position in the appropriate container space
@@ -426,6 +496,23 @@ export class Game {
       // Constrain Y to stay within tray (centered vertically)
       if (currentInTray) {
         sprite.y = 0;
+      }
+
+      // Update all pieces in lock group maintaining offsets
+      for (const groupPieceIndex of this.draggedLockGroup) {
+        if (groupPieceIndex !== pieceIndex) {
+          const groupSprite = this.pieces.get(groupPieceIndex);
+          const offset = this.lockGroupOffsets.get(groupPieceIndex);
+          if (groupSprite && offset) {
+            groupSprite.x = sprite.x + offset.x;
+            groupSprite.y = sprite.y + offset.y;
+
+            // Constrain in tray
+            if (currentInTray) {
+              groupSprite.y = 0;
+            }
+          }
+        }
       }
 
       this.onPieceMove?.(pieceIndex, sprite.x, sprite.y);
@@ -442,42 +529,56 @@ export class Game {
       sprite.zIndex = 0;
       sprite.filters = [];
 
+      // Reset z-index for all pieces in lock group
+      for (const groupPieceIndex of this.draggedLockGroup) {
+        const groupSprite = this.pieces.get(groupPieceIndex);
+        if (groupSprite && groupPieceIndex !== pieceIndex) {
+          groupSprite.zIndex = 0;
+        }
+      }
+
       // Check if dropped in tray zone
       const globalPos = sprite.getGlobalPosition();
       const droppedInTrayZone = this.isInTray(globalPos.y);
 
       if (droppedInTrayZone) {
-        // Move to tray (if not already there)
+        // Move entire lock group to tray
         if (!inTray) {
-          this.boardContainer.removeChild(sprite);
-          this.trayPiecesContainer.addChild(sprite);
-          this.pieceInTray.set(pieceIndex, true);
+          for (const groupPieceIndex of this.draggedLockGroup) {
+            const groupSprite = this.pieces.get(groupPieceIndex);
+            if (groupSprite && !this.pieceInTray.get(groupPieceIndex)) {
+              this.boardContainer.removeChild(groupSprite);
+              this.trayPiecesContainer.addChild(groupSprite);
+              this.pieceInTray.set(groupPieceIndex, true);
 
-          // Place at cursor X position in tray, not at end
-          const trayLocalPos = this.trayPiecesContainer.toLocal(globalPos);
-          sprite.x = trayLocalPos.x;
-          sprite.y = 0;
+              // Position in tray
+              const offset = this.lockGroupOffsets.get(groupPieceIndex);
+              if (groupPieceIndex === pieceIndex) {
+                const trayLocalPos = this.trayPiecesContainer.toLocal(globalPos);
+                groupSprite.x = trayLocalPos.x;
+              } else if (offset) {
+                groupSprite.x = sprite.x + offset.x;
+              }
+              groupSprite.y = 0;
+            }
+          }
 
-          console.log('[drag] DROP board->tray piece', pieceIndex, {
-            globalPos: { x: globalPos.x, y: globalPos.y },
-            newTrayPos: { x: sprite.x, y: sprite.y },
-          });
+          console.log('[drag] DROP board->tray lock group', this.draggedLockGroup);
         } else {
-          console.log('[drag] DROP in tray (stayed) piece', pieceIndex, {
-            globalPos: { x: globalPos.x, y: globalPos.y },
-            trayPos: { x: sprite.x, y: sprite.y },
-          });
+          console.log('[drag] DROP in tray (stayed) lock group', this.draggedLockGroup);
         }
       } else {
-        console.log('[drag] DROP on board piece', pieceIndex, {
-          globalPos: { x: globalPos.x, y: globalPos.y },
-          boardPos: { x: sprite.x, y: sprite.y },
-        });
+        console.log('[drag] DROP on board lock group', this.draggedLockGroup);
       }
 
-      this.onPieceDrop?.(pieceIndex, sprite.x, sprite.y, sprite.rotation);
+      const inPanel = this.pieceInTray.get(pieceIndex) || false;
+      this.onPieceDrop?.(pieceIndex, sprite.x, sprite.y, sprite.rotation, inPanel);
+
+      // Clear lock group drag state
       this.draggedPiece = null;
       this.dragStartedInTray = false;
+      this.draggedLockGroup = [];
+      this.lockGroupOffsets.clear();
     };
 
     sprite.on('pointerup', handleDrop);
@@ -554,6 +655,30 @@ export class Game {
           this.rotatingPiece = hitPiece;
           this.rotationStartAngle = hitPiece.rotation;
           hitPiece.zIndex = 1000;
+
+          // Get lock group and calculate offsets for rotation
+          this.rotatingLockGroup = this.getPiecesInLockGroup(pieceIndex);
+          this.rotationGroupOffsets.clear();
+
+          for (const groupPieceIndex of this.rotatingLockGroup) {
+            const groupSprite = this.pieces.get(groupPieceIndex);
+            if (groupSprite && groupPieceIndex !== pieceIndex) {
+              // Calculate offset from rotating piece
+              const dx = groupSprite.x - hitPiece.x;
+              const dy = groupSprite.y - hitPiece.y;
+              // Store distance and angle relative to rotating piece
+              const distance = Math.sqrt(dx * dx + dy * dy);
+              const angle = Math.atan2(dy, dx);
+              this.rotationGroupOffsets.set(groupPieceIndex, {
+                x: dx,
+                y: dy,
+                angle: angle,
+              });
+              // Raise z-index for all pieces in group
+              groupSprite.zIndex = 1000;
+            }
+          }
+
           canvas.requestPointerLock();
         } else if (!this.isInTray(screenY)) {
           // Rotate board
@@ -579,8 +704,36 @@ export class Game {
         this.applyBoardTransform();
       } else if (this.isRotatingPiece && this.rotatingPiece) {
         const dx = e.movementX;
-        this.rotatingPiece.rotation += dx * 0.01;
+        const rotationDelta = dx * 0.01;
+        this.rotatingPiece.rotation += rotationDelta;
         const pieceIndex = (this.rotatingPiece as any).pieceIndex;
+
+        // Rotate all pieces in lock group around the rotating piece
+        for (const groupPieceIndex of this.rotatingLockGroup) {
+          if (groupPieceIndex !== pieceIndex) {
+            const groupSprite = this.pieces.get(groupPieceIndex);
+            const offset = this.rotationGroupOffsets.get(groupPieceIndex);
+            if (groupSprite && offset) {
+              // Rotate the offset vector by the rotation delta
+              const cos = Math.cos(rotationDelta);
+              const sin = Math.sin(rotationDelta);
+              const newDx = offset.x * cos - offset.y * sin;
+              const newDy = offset.x * sin + offset.y * cos;
+
+              // Update position relative to rotating piece
+              groupSprite.x = this.rotatingPiece.x + newDx;
+              groupSprite.y = this.rotatingPiece.y + newDy;
+
+              // Update rotation
+              groupSprite.rotation += rotationDelta;
+
+              // Update stored offset for next frame
+              offset.x = newDx;
+              offset.y = newDy;
+            }
+          }
+        }
+
         this.onPieceRotate?.(pieceIndex, this.rotatingPiece.rotation);
       }
 
@@ -598,11 +751,25 @@ export class Game {
       if (this.isRotatingPiece && this.rotatingPiece && e.button === 2) {
         const pieceIndex = (this.rotatingPiece as any).pieceIndex;
         this.rotatingPiece.zIndex = 0;
+
+        // Reset z-index for all pieces in rotating lock group
+        for (const groupPieceIndex of this.rotatingLockGroup) {
+          const groupSprite = this.pieces.get(groupPieceIndex);
+          if (groupSprite && groupPieceIndex !== pieceIndex) {
+            groupSprite.zIndex = 0;
+          }
+        }
+
         // Only emit drop if we weren't also dragging
         if (!this.isDragging) {
-          this.onPieceDrop?.(pieceIndex, this.rotatingPiece.x, this.rotatingPiece.y, this.rotatingPiece.rotation);
+          const inPanel = this.pieceInTray.get(pieceIndex) || false;
+          this.onPieceDrop?.(pieceIndex, this.rotatingPiece.x, this.rotatingPiece.y, this.rotatingPiece.rotation, inPanel);
         }
         this.rotatingPiece = null;
+
+        // Clear rotation lock group state
+        this.rotatingLockGroup = [];
+        this.rotationGroupOffsets.clear();
       }
 
       this.isPanning = false;
@@ -712,6 +879,33 @@ export class Game {
     if (piece) {
       piece.rotation += angleDelta;
       const pieceIndex = (piece as any).pieceIndex;
+
+      // Rotate all pieces in lock group around the rotating piece
+      for (const groupPieceIndex of this.rotatingLockGroup) {
+        if (groupPieceIndex !== pieceIndex) {
+          const groupSprite = this.pieces.get(groupPieceIndex);
+          const offset = this.rotationGroupOffsets.get(groupPieceIndex);
+          if (groupSprite && offset) {
+            // Rotate the offset vector by the rotation delta
+            const cos = Math.cos(angleDelta);
+            const sin = Math.sin(angleDelta);
+            const newDx = offset.x * cos - offset.y * sin;
+            const newDy = offset.x * sin + offset.y * cos;
+
+            // Update position relative to rotating piece
+            groupSprite.x = piece.x + newDx;
+            groupSprite.y = piece.y + newDy;
+
+            // Update rotation
+            groupSprite.rotation += angleDelta;
+
+            // Update stored offset for next frame
+            offset.x = newDx;
+            offset.y = newDy;
+          }
+        }
+      }
+
       this.onPieceRotate?.(pieceIndex, piece.rotation);
     }
   }
@@ -728,6 +922,29 @@ export class Game {
       const pieceIndex = (piece as any).pieceIndex;
       this.rotatingPiece = piece;
       piece.zIndex = 1000;
+
+      // Get lock group and calculate offsets for rotation
+      this.rotatingLockGroup = this.getPiecesInLockGroup(pieceIndex);
+      this.rotationGroupOffsets.clear();
+
+      for (const groupPieceIndex of this.rotatingLockGroup) {
+        const groupSprite = this.pieces.get(groupPieceIndex);
+        if (groupSprite && groupPieceIndex !== pieceIndex) {
+          // Calculate offset from rotating piece
+          const dx = groupSprite.x - piece.x;
+          const dy = groupSprite.y - piece.y;
+          const distance = Math.sqrt(dx * dx + dy * dy);
+          const angle = Math.atan2(dy, dx);
+          this.rotationGroupOffsets.set(groupPieceIndex, {
+            x: dx,
+            y: dy,
+            angle: angle,
+          });
+          // Raise z-index for all pieces in group
+          groupSprite.zIndex = 1000;
+        }
+      }
+
       // Grab the piece for network sync
       this.onPieceGrab?.(pieceIndex);
       return true;
@@ -740,9 +957,23 @@ export class Game {
     if (this.rotatingPiece) {
       const pieceIndex = (this.rotatingPiece as any).pieceIndex;
       this.rotatingPiece.zIndex = 0;
+
+      // Reset z-index for all pieces in rotating lock group
+      for (const groupPieceIndex of this.rotatingLockGroup) {
+        const groupSprite = this.pieces.get(groupPieceIndex);
+        if (groupSprite && groupPieceIndex !== pieceIndex) {
+          groupSprite.zIndex = 0;
+        }
+      }
+
       // Drop the piece for network sync
-      this.onPieceDrop?.(pieceIndex, this.rotatingPiece.x, this.rotatingPiece.y, this.rotatingPiece.rotation);
+      const inPanel = this.pieceInTray.get(pieceIndex) || false;
+      this.onPieceDrop?.(pieceIndex, this.rotatingPiece.x, this.rotatingPiece.y, this.rotatingPiece.rotation, inPanel);
       this.rotatingPiece = null;
+
+      // Clear rotation lock group state
+      this.rotatingLockGroup = [];
+      this.rotationGroupOffsets.clear();
     }
   }
 
@@ -750,7 +981,7 @@ export class Game {
   setHandlers(handlers: {
     onPieceGrab: (pieceIndex: number) => void;
     onPieceMove: (pieceIndex: number, x: number, y: number) => void;
-    onPieceDrop: (pieceIndex: number, x: number, y: number, rotation: number) => void;
+    onPieceDrop: (pieceIndex: number, x: number, y: number, rotation: number, inPanel: boolean) => void;
     onPieceRotate?: (pieceIndex: number, rotation: number) => void;
   }) {
     this.onPieceGrab = handlers.onPieceGrab;
@@ -771,6 +1002,69 @@ export class Game {
     const sprite = this.pieces.get(pieceIndex);
     if (sprite && sprite !== this.draggedPiece) {
       sprite.rotation = rotation;
+    }
+  }
+
+  /**
+   * Update lock group membership based on server broadcast
+   * This is called when receiving socket events about lock group changes
+   */
+  updateLockGroupFromServer(lockGroup: number[]) {
+    if (lockGroup.length === 0) return;
+
+    // Find or assign a lock group ID
+    // Use the first piece's current lock group ID, or create a new one
+    const existingGroupId = this.pieceLockGroups.get(lockGroup[0]);
+    const groupId = existingGroupId ?? Math.max(...Array.from(this.pieceLockGroups.values()).filter(g => g !== null) as number[], 0) + 1;
+
+    // Update all pieces in the group
+    this.updateLockGroup(lockGroup, groupId);
+
+    console.log(`[lockgroup] Updated lock group ${groupId}:`, lockGroup);
+  }
+
+  /**
+   * Update which container a piece is in (tray vs board)
+   * Called when receiving remote piece:dropped events
+   */
+  updatePieceContainer(pieceIndex: number, inPanel: boolean, panelOrder: number | null) {
+    const sprite = this.pieces.get(pieceIndex);
+    if (!sprite) return;
+
+    // Don't move pieces the local user is currently dragging
+    if (sprite === this.draggedPiece) return;
+
+    const currentlyInTray = this.pieceInTray.get(pieceIndex);
+
+    // No change needed
+    if (currentlyInTray === inPanel) return;
+
+    if (inPanel) {
+      // Move to tray
+      if (sprite.parent === this.boardContainer) {
+        this.boardContainer.removeChild(sprite);
+        this.trayPiecesContainer.addChild(sprite);
+        this.pieceInTray.set(pieceIndex, true);
+
+        // Position in tray based on panelOrder
+        if (panelOrder !== null) {
+          sprite.x = this.trayPiecePadding + panelOrder * this.trayPieceSpacing;
+          sprite.y = 0;
+        }
+
+        console.log('[sync] Moved piece', pieceIndex, 'to tray at order', panelOrder);
+      }
+    } else {
+      // Move to board
+      if (sprite.parent === this.trayPiecesContainer) {
+        this.trayPiecesContainer.removeChild(sprite);
+        this.boardContainer.addChild(sprite);
+        this.pieceInTray.set(pieceIndex, false);
+
+        // Position is already set by updatePiecePosition call
+
+        console.log('[sync] Moved piece', pieceIndex, 'to board');
+      }
     }
   }
 

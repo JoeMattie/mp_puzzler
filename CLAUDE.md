@@ -123,7 +123,6 @@ CLIENT_URL=http://localhost:5173
 - **Git Workflow**: Always work on feature branches, not directly on main. Create a feature branch for each task/feature.
 - **PixiJS**: Use PixiJS builtins whenever possible (coordinate transforms, hit testing, containers, etc.) rather than manual implementations
 - **Type Safety**: Always run `pnpm build` after making changes to catch TypeScript errors. The build runs `tsc` which catches type mismatches that could cause runtime bugs (e.g., accessing non-existent properties)
-- **Planning**: Use superpowers skills (brainstorming, writing-plans, executing-plans, etc.) for multi-step tasks. Plan before implementing.
 - **Documentation**: Update this CLAUDE.md file with helpful information about processes, procedures, and learnings when appropriate. If unsure whether something should be documented, ask.
 
 ## Verification Steps
