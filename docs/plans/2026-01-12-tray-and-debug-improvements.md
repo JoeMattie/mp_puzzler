@@ -1,7 +1,5 @@
 # Tray and Debug Improvements Implementation Plan
 
-> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
-
 **Goal:** Fix tray-related bugs (drop position, rotation, constraints, scaling) and add debug mode for edge highlighting.
 
 **Architecture:** All changes are in the client package, primarily in `Game.ts`. Debug mode uses a global `window.DEBUG` flag toggled by tilde key. Tray improvements involve fixing drop logic and adding dynamic scaling based on piece count.

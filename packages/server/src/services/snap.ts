@@ -38,6 +38,8 @@ export async function checkSnap(
   // Normalize rotation
   rotation = normalizeRotation(rotation);
 
+  console.log(`[snap] Checking snap for piece ${pieceIndex} at (${x.toFixed(1)}, ${y.toFixed(1)}) rotation ${rotation.toFixed(3)}`);
+
   const snappedEdges: string[] = [];
   let newX = x;
   let newY = y;
@@ -49,31 +51,54 @@ export async function checkSnap(
       where: { gameId, pieceIndex: edge.neighborIndex },
     });
 
-    if (!neighborState || neighborState.inPanel) continue;
+    if (!neighborState || neighborState.inPanel) {
+      console.log(`[snap]   Edge ${edge.edgeId}: neighbor ${edge.neighborIndex} ${!neighborState ? 'not found' : 'in panel'}`);
+      continue;
+    }
 
     const neighborPiece = stencil.pieces[edge.neighborIndex];
 
     // Calculate expected position relative to neighbor
+    // The offset from correctPosition assumes rotation = 0, so we need to rotate it
+    // by the neighbor's actual rotation to get the expected offset in the current orientation
     const expectedDx = piece.correctPosition.x - neighborPiece.correctPosition.x;
     const expectedDy = piece.correctPosition.y - neighborPiece.correctPosition.y;
 
-    const expectedX = neighborState.x + expectedDx;
-    const expectedY = neighborState.y + expectedDy;
+    // Rotate the expected offset by the neighbor's rotation
+    const cos = Math.cos(neighborState.rotation);
+    const sin = Math.sin(neighborState.rotation);
+    const rotatedDx = expectedDx * cos - expectedDy * sin;
+    const rotatedDy = expectedDx * sin + expectedDy * cos;
+
+    const expectedX = neighborState.x + rotatedDx;
+    const expectedY = neighborState.y + rotatedDy;
 
     // Check position distance
     const dx = x - expectedX;
     const dy = y - expectedY;
     const distance = Math.sqrt(dx * dx + dy * dy);
 
-    // Check rotation difference
+    // Check rotation difference (both pieces must be at same rotation to snap)
     const rotationDiff = Math.abs(normalizeRotation(rotation - neighborState.rotation));
 
+    console.log(`[snap]   Edge ${edge.edgeId}:`);
+    console.log(`[snap]     Neighbor at (${neighborState.x.toFixed(1)}, ${neighborState.y.toFixed(1)}) rotation ${neighborState.rotation.toFixed(3)}`);
+    console.log(`[snap]     Base offset (${expectedDx.toFixed(1)}, ${expectedDy.toFixed(1)}) -> Rotated (${rotatedDx.toFixed(1)}, ${rotatedDy.toFixed(1)})`);
+    console.log(`[snap]     Expected position (${expectedX.toFixed(1)}, ${expectedY.toFixed(1)})`);
+    console.log(`[snap]     Distance ${distance.toFixed(1)} (threshold ${threshold.toFixed(1)})`);
+    console.log(`[snap]     Rotation diff ${rotationDiff.toFixed(3)} (threshold ${ROTATION_THRESHOLD.toFixed(3)})`);
+
+    // Pieces snap if they're close in position AND have matching rotations
     if (distance < threshold && rotationDiff < ROTATION_THRESHOLD) {
       // Snap!
+      console.log(`[snap]     ✓ SNAPPED!`);
       snappedEdges.push(edge.edgeId);
       newX = expectedX;
       newY = expectedY;
+      // Match the neighbor's rotation to ensure lock group has consistent rotation
       newRotation = neighborState.rotation;
+    } else {
+      console.log(`[snap]     ✗ No snap: ${distance >= threshold ? 'distance too far' : 'rotation too different'}`);
     }
   }
 
@@ -128,6 +153,11 @@ export async function checkSnap(
       where: { gameId, lockGroup: lockGroupId },
     });
     newLockGroup = groupPieces.map(p => p.pieceIndex);
+  }
+
+  console.log(`[snap] Result: ${snappedEdges.length > 0 ? `SNAPPED ${snappedEdges.length} edge(s)` : 'no snap'}`);
+  if (snappedEdges.length > 0) {
+    console.log(`[snap]   Lock group: [${newLockGroup.join(', ')}]`);
   }
 
   return {

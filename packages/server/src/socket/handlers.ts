@@ -133,7 +133,7 @@ export function registerSocketHandlers(
     });
 
     // Handle piece drop
-    socket.on('piece:drop', async ({ pieceIndex, x, y, rotation }, callback) => {
+    socket.on('piece:drop', async ({ pieceIndex, x, y, rotation, inPanel }, callback) => {
       const owners = pieceOwners.get(gameId)!;
 
       // Verify ownership
@@ -159,36 +159,61 @@ export function registerSocketHandlers(
       // Release ownership
       lockGroupPieces.forEach((idx) => owners.delete(idx));
 
-      // Check for snap
-      const snapResult = await checkSnap(gameId, pieceIndex, x, y, rotation);
+      let finalX = x;
+      let finalY = y;
+      let finalRotation = rotation;
+      let snapResult: { snapped: boolean; snappedEdges: string[]; newLockGroup: number[] } = { snapped: false, snappedEdges: [], newLockGroup: [] };
 
-      // Save position (use snapped position if applicable)
+      // Only check snap if NOT in panel
+      if (!inPanel) {
+        const result = await checkSnap(gameId, pieceIndex, x, y, rotation);
+        snapResult = result;
+        finalX = result.newPosition.x;
+        finalY = result.newPosition.y;
+        finalRotation = result.newRotation;
+      }
+
+      // Calculate panel order if in panel
+      let panelOrder: number | null = null;
+      if (inPanel) {
+        // Get max panel order and increment
+        const maxOrder = await prisma.pieceState.aggregate({
+          where: { gameId, inPanel: true },
+          _max: { panelOrder: true },
+        });
+        panelOrder = (maxOrder._max.panelOrder ?? -1) + 1;
+      }
+
+      // Save position
       await prisma.pieceState.update({
         where: { gameId_pieceIndex: { gameId, pieceIndex } },
         data: {
-          x: snapResult.newPosition.x,
-          y: snapResult.newPosition.y,
-          rotation: snapResult.newRotation,
-          inPanel: false,
-          panelOrder: null,
+          x: finalX,
+          y: finalY,
+          rotation: finalRotation,
+          inPanel,
+          panelOrder,
         },
       });
 
       callback({
-        x: snapResult.newPosition.x,
-        y: snapResult.newPosition.y,
-        rotation: snapResult.newRotation,
+        x: finalX,
+        y: finalY,
+        rotation: finalRotation,
         snapped: snapResult.snapped,
         edges: snapResult.snappedEdges,
+        lockGroup: snapResult.snapped ? snapResult.newLockGroup : undefined,
       });
 
       socket.to(`game:${gameSlug}`).emit('piece:dropped', {
         pieceIndex,
-        x: snapResult.newPosition.x,
-        y: snapResult.newPosition.y,
-        rotation: snapResult.newRotation,
+        x: finalX,
+        y: finalY,
+        rotation: finalRotation,
         snapped: snapResult.snapped,
         newLockGroup: snapResult.snapped ? snapResult.newLockGroup : null,
+        inPanel,
+        panelOrder,
       });
 
       if (snapResult.snapped) {
