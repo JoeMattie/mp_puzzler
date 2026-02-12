@@ -30,3 +30,7 @@ npm-debug.log*
 
 # Coverage
 coverage/
+
+# Uploads
+packages/server/uploads/*
+!packages/server/uploads/.gitkeep

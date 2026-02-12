@@ -3,7 +3,10 @@ import { z } from 'zod';
 
 export const createGameSchema = z.object({
   imageId: z.string().uuid(),
-  pieceCount: z.number().int().min(200).max(900),
+  pieceCount: z.union([
+    z.literal(25), // Debug mode
+    z.number().int().min(200).max(900)
+  ]),
   tileType: z.union([
     z.literal('classic'),
     z.string().regex(/^pentagon_(0[1-9]|1[0-5])$/)
