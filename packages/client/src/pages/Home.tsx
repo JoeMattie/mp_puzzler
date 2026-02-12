@@ -79,9 +79,9 @@ export function Home() {
                 alignItems: 'center',
                 gap: '15px',
                 padding: '12px',
-                border: '1px solid #ddd',
+                border: '1px solid rgba(255, 255, 255, 0.1)',
                 borderRadius: '8px',
-                background: '#fafafa',
+                background: 'rgba(255, 255, 255, 0.05)',
               }}
             >
               <img
@@ -112,7 +112,6 @@ export function Home() {
                     background: game.playerCount > 0 ? '#ccc' : '#dc3545',
                     color: 'white',
                     border: 'none',
-                    borderRadius: '4px',
                     cursor: game.playerCount > 0 ? 'not-allowed' : 'pointer',
                   }}
                   title={game.playerCount > 0 ? 'Cannot delete while players are connected' : 'Delete game'}
