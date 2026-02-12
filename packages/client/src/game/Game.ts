@@ -93,15 +93,17 @@ export class Game {
 
     if (this.destroyed) return;
 
-    // Handle WebGL context loss during HMR
+    // Handle WebGL context loss - stop rendering to prevent browser lockup
     this.app.canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
-      console.warn('[game] WebGL context lost');
+      console.warn('[game] WebGL context lost, stopping renderer');
+      this.app.ticker.stop();
+      this.app.renderer.clear();
     });
 
     this.app.canvas.addEventListener('webglcontextrestored', () => {
-      console.log('[game] WebGL context restored');
-      // May need to reinitialize textures
+      console.log('[game] WebGL context restored, restarting renderer');
+      this.app.ticker.start();
     });
 
     // Create container hierarchy
