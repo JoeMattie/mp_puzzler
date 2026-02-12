@@ -178,9 +178,30 @@ export function PuzzleCanvas({ gameSlug }: Props) {
   }, [gameSlug]);
 
   return (
-    <canvas
-      ref={canvasRef}
-      style={{ width: '100%', height: '100%', display: 'block' }}
-    />
+    <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+      <canvas
+        ref={canvasRef}
+        style={{ width: '100%', height: '100%', display: 'block' }}
+      />
+      <button
+        onClick={() => gameRef.current?.shuffleTray()}
+        style={{
+          position: 'absolute',
+          bottom: 92,
+          left: 8,
+          padding: '4px 10px',
+          fontSize: '13px',
+          background: 'rgba(255,255,255,0.12)',
+          color: '#ccc',
+          border: '1px solid rgba(255,255,255,0.2)',
+          borderRadius: '4px',
+          cursor: 'pointer',
+          zIndex: 10,
+        }}
+        title="Shuffle tray pieces"
+      >
+        ⟳ Shuffle
+      </button>
+    </div>
   );
 }

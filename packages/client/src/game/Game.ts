@@ -319,18 +319,19 @@ export class Game {
       }
     }
 
+    // Set tray scale and spacing BEFORE centering so pieces are positioned correctly
+    const trayScale = this.calculateTrayScale();
+    this.trayPiecesContainer.scale.set(trayScale);
+    this.trayPieceSpacing = this.calculateTraySpacing(trayScale);
+
+    // Reposition tray pieces with correct spacing
+    this.redistributeTrayPieces();
+
     // Center board initially
     this.centerBoard();
 
     // Draw puzzle outline
     this.drawPuzzleOutline();
-
-    // Set tray scale based on piece size
-    const trayScale = this.calculateTrayScale();
-    this.trayPiecesContainer.scale.set(trayScale);
-
-    // Calculate optimal spacing based on piece dimensions and tray width
-    this.trayPieceSpacing = this.calculateTraySpacing(trayScale);
   }
 
   private centerBoard() {
@@ -367,6 +368,49 @@ export class Game {
   private updateTrayPiecePositions() {
     // Apply scroll offset
     this.trayPiecesContainer.x = -this.trayScrollX;
+  }
+
+  /**
+   * Redistribute tray pieces evenly with current spacing (preserves order)
+   */
+  private redistributeTrayPieces() {
+    const trayPieces: { pieceIndex: number; sprite: Sprite }[] = [];
+    for (const [pieceIndex, inTray] of this.pieceInTray) {
+      if (!inTray) continue;
+      const sprite = this.pieces.get(pieceIndex);
+      if (sprite) trayPieces.push({ pieceIndex, sprite });
+    }
+    // Sort by current x position to preserve order
+    trayPieces.sort((a, b) => a.sprite.x - b.sprite.x);
+    for (let i = 0; i < trayPieces.length; i++) {
+      trayPieces[i].sprite.x = this.trayPiecePadding + i * this.trayPieceSpacing;
+      trayPieces[i].sprite.y = 0;
+    }
+  }
+
+  /**
+   * Shuffle tray pieces randomly and redistribute with even spacing
+   */
+  shuffleTray() {
+    const trayPieces: { pieceIndex: number; sprite: Sprite }[] = [];
+    for (const [pieceIndex, inTray] of this.pieceInTray) {
+      if (!inTray) continue;
+      const sprite = this.pieces.get(pieceIndex);
+      if (sprite) trayPieces.push({ pieceIndex, sprite });
+    }
+    // Fisher-Yates shuffle
+    for (let i = trayPieces.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [trayPieces[i], trayPieces[j]] = [trayPieces[j], trayPieces[i]];
+    }
+    for (let i = 0; i < trayPieces.length; i++) {
+      trayPieces[i].sprite.x = this.trayPiecePadding + i * this.trayPieceSpacing;
+      trayPieces[i].sprite.y = 0;
+    }
+    // Reset scroll
+    this.trayScrollX = 0;
+    this.targetTrayScrollX = 0;
+    this.updateTrayPiecePositions();
   }
 
   private getPiecesWithMatchingEdges(pieceIndex: number): number[] {
@@ -478,15 +522,16 @@ export class Game {
     return scale;
   }
 
-  private calculateTraySpacing(trayScale: number): number {
+  private calculateTraySpacing(_trayScale: number): number {
     if (!this.stencil || this.stencil.pieces.length === 0) return 100;
 
-    // Calculate average piece width (scaled)
+    // Calculate average piece width in local (unscaled) coordinates
+    // Positions are in the tray container's local space, which is then scaled by trayScale
     let totalWidth = 0;
     for (const piece of this.stencil.pieces) {
       totalWidth += piece.bounds.w;
     }
-    const avgPieceWidth = (totalWidth / this.stencil.pieces.length) * trayScale;
+    const avgPieceWidth = totalWidth / this.stencil.pieces.length;
 
     // Fixed relative gap: 0.2 * piece diameter between each piece
     return avgPieceWidth * 1.2;
@@ -1361,8 +1406,16 @@ export class Game {
     if (this.handleWindowMouseUp) {
       window.removeEventListener('mouseup', this.handleWindowMouseUp);
     }
-    if (this.initialized && this.app.stage) {
-      this.app.destroy(true);
+    if (this.initialized) {
+      try {
+        this.app.ticker.stop();
+      } catch { /* ignore */ }
+      try {
+        // Don't destroy the canvas (false) - React owns it
+        this.app.destroy(false, { children: true, texture: true });
+      } catch (err) {
+        console.warn('[game] Error during destroy:', err);
+      }
     }
   }
 }
