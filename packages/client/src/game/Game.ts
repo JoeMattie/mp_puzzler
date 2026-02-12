@@ -771,8 +771,9 @@ export class Game {
         this.boardTransform.rotation += dx * 0.005;
         this.applyBoardTransform();
       } else if (this.isRotatingPiece && this.rotatingPiece) {
+        const dx = e.movementX;
         const dy = e.movementY;
-        const rotationDelta = -dy * 0.01;
+        const rotationDelta = (dx - dy) * 0.01;
         this.rotatingPiece.rotation += rotationDelta;
         const pieceIndex = (this.rotatingPiece as any).pieceIndex;
 
