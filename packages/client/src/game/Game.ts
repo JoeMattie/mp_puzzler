@@ -1,5 +1,5 @@
 // packages/client/src/game/Game.ts
-import { Application, Container, Sprite, Texture, Rectangle, Graphics, Text, TextStyle, ColorMatrixFilter, Point } from 'pixi.js';
+import { Application, Container, Sprite, Texture, Rectangle, Graphics, Text, TextStyle, ColorMatrixFilter, Point, Polygon } from 'pixi.js';
 import type { Stencil, GameState } from '@mp-puzzler/shared';
 import { generateSpriteSheet, GeneratedSpriteSheet } from './SpriteSheetGenerator';
 import { InputManager } from './InputManager';
@@ -65,6 +65,7 @@ export class Game {
 
   // Input manager
   private inputManager!: InputManager;
+  private handleWindowMouseUp?: () => void;
 
   // Event handlers
   private onPieceGrab?: (pieceIndex: number) => void;
@@ -220,6 +221,14 @@ export class Game {
       sprite.eventMode = 'static';
       sprite.cursor = 'grab';
 
+      // Set pixel-perfect hit area from piece path
+      const hitPoints = this.svgPathToPolygonPoints(
+        piece.path,
+        piece.bounds.x + piece.bounds.w / 2,
+        piece.bounds.y + piece.bounds.h / 2
+      );
+      sprite.hitArea = new Polygon(hitPoints);
+
       // Store piece index
       (sprite as any).pieceIndex = frame.pieceIndex;
 
@@ -328,6 +337,50 @@ export class Game {
     for (const idx of pieceIndices) {
       this.pieceLockGroups.set(idx, lockGroupId);
     }
+  }
+
+  /**
+   * Parse an SVG path string into polygon points for hit testing.
+   * Converts M, L, C, and Z commands into a flat array of [x, y, x, y, ...].
+   * Cubic beziers are flattened by sampling points along the curve.
+   */
+  private svgPathToPolygonPoints(svgPath: string, offsetX: number, offsetY: number): number[] {
+    const points: number[] = [];
+    // Tokenize: split on command letters, keeping the letter
+    const commands = svgPath.match(/[MLCZ][^MLCZ]*/gi) || [];
+    let cx = 0, cy = 0;
+
+    for (const cmd of commands) {
+      const type = cmd[0].toUpperCase();
+      const nums = cmd.slice(1).trim().split(/[\s,]+/).filter(s => s.length > 0).map(Number);
+
+      if (type === 'M') {
+        cx = nums[0]; cy = nums[1];
+        points.push(cx - offsetX, cy - offsetY);
+      } else if (type === 'L') {
+        cx = nums[0]; cy = nums[1];
+        points.push(cx - offsetX, cy - offsetY);
+      } else if (type === 'C') {
+        // Cubic bezier: C x1 y1 x2 y2 x y (may have multiple sets)
+        for (let i = 0; i < nums.length; i += 6) {
+          const x1 = nums[i], y1 = nums[i + 1];
+          const x2 = nums[i + 2], y2 = nums[i + 3];
+          const x3 = nums[i + 4], y3 = nums[i + 5];
+          // Sample the bezier curve
+          const steps = 8;
+          for (let s = 1; s <= steps; s++) {
+            const t = s / steps;
+            const mt = 1 - t;
+            const px = mt * mt * mt * cx + 3 * mt * mt * t * x1 + 3 * mt * t * t * x2 + t * t * t * x3;
+            const py = mt * mt * mt * cy + 3 * mt * mt * t * y1 + 3 * mt * t * t * y2 + t * t * t * y3;
+            points.push(px - offsetX, py - offsetY);
+          }
+          cx = x3; cy = y3;
+        }
+      }
+      // Z closes the path, no points needed
+    }
+    return points;
   }
 
   private drawPuzzleOutline() {
@@ -591,6 +644,10 @@ export class Game {
     // Prevent context menu on right click
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
+    // Prevent middle-click auto-scroll
+    canvas.addEventListener('auxclick', (e) => e.preventDefault());
+    canvas.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
+
     // Keyboard listener for debug mode toggle
     window.addEventListener('keydown', (e) => {
       if (e.key === '`' || e.key === '~') {
@@ -630,6 +687,15 @@ export class Game {
 
       // Check if clicking on a piece
       const hitPiece = this.getPieceAtScreen(screenX, screenY);
+
+      if (e.button === 1) {
+        // Middle click - pan tray regardless of piece hover
+        if (this.isInTray(screenY)) {
+          this.inputManager.startTrayDrag(screenX);
+          e.preventDefault();
+          return;
+        }
+      }
 
       if (e.button === 0) {
         // Left click
@@ -703,8 +769,8 @@ export class Game {
         this.boardTransform.rotation += dx * 0.005;
         this.applyBoardTransform();
       } else if (this.isRotatingPiece && this.rotatingPiece) {
-        const dx = e.movementX;
-        const rotationDelta = dx * 0.01;
+        const dy = e.movementY;
+        const rotationDelta = -dy * 0.01;
         this.rotatingPiece.rotation += rotationDelta;
         const pieceIndex = (this.rotatingPiece as any).pieceIndex;
 
@@ -778,6 +844,18 @@ export class Game {
       this.inputManager.endTrayDrag();
     });
 
+    // Window-level mouseup to catch releases outside the canvas/window
+    this.handleWindowMouseUp = () => {
+      if (this.isPanning || this.isRotatingBoard || this.isRotatingPiece) {
+        document.exitPointerLock();
+      }
+      this.isPanning = false;
+      this.isRotatingBoard = false;
+      this.isRotatingPiece = false;
+      this.inputManager.endTrayDrag();
+    };
+    window.addEventListener('mouseup', this.handleWindowMouseUp);
+
     // Touch events handled by InputManager
     canvas.addEventListener('touchstart', (e) => this.inputManager.handleTouchStart(e), { passive: false });
     canvas.addEventListener('touchmove', (e) => this.inputManager.handleTouchMove(e), { passive: false });
@@ -793,9 +871,7 @@ export class Game {
         if (this.pieceInTray.get((sprite as any).pieceIndex)) {
           const localX = trayPos.x - sprite.x;
           const localY = trayPos.y - sprite.y;
-          const halfW = sprite.width / 2;
-          const halfH = sprite.height / 2;
-          if (localX >= -halfW && localX <= halfW && localY >= -halfH && localY <= halfH) {
+          if (sprite.hitArea && (sprite.hitArea as Polygon).contains(localX, localY)) {
             return sprite;
           }
         }
@@ -807,13 +883,9 @@ export class Game {
     const boardPos = this.screenToBoard({ x: screenX, y: screenY });
     for (const [, sprite] of this.pieces) {
       if (!this.pieceInTray.get((sprite as any).pieceIndex)) {
-        const bounds = sprite.getBounds();
-        // Convert bounds to board space check
         const localX = boardPos.x - sprite.x;
         const localY = boardPos.y - sprite.y;
-        const halfW = sprite.width / 2;
-        const halfH = sprite.height / 2;
-        if (localX >= -halfW && localX <= halfW && localY >= -halfH && localY <= halfH) {
+        if (sprite.hitArea && (sprite.hitArea as Polygon).contains(localX, localY)) {
           return sprite;
         }
       }
@@ -1124,6 +1196,9 @@ export class Game {
   destroy() {
     this.destroyed = true;
     window.removeEventListener('resize', this.handleResize);
+    if (this.handleWindowMouseUp) {
+      window.removeEventListener('mouseup', this.handleWindowMouseUp);
+    }
     if (this.initialized && this.app.stage) {
       this.app.destroy(true);
     }

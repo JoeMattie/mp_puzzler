@@ -22,18 +22,44 @@ export function PuzzleCanvas({ gameSlug }: Props) {
     gameRef.current = game;
     let cancelled = false;
 
+    async function loadGameData(retryCount = 0): Promise<boolean> {
+      try {
+        const [gameData, stencil, state] = await Promise.all([
+          api.games.get(gameSlug),
+          api.games.getStencil(gameSlug),
+          api.games.getState(gameSlug),
+        ]);
+        if (cancelled) return false;
+
+        await game.loadPuzzle(gameData.imageUrl, stencil, state);
+        if (cancelled) return false;
+        return true;
+      } catch (err) {
+        if (cancelled) return false;
+        console.error('[puzzle] Failed to load puzzle:', err);
+        if (retryCount < 3) {
+          const delay = Math.min(1000 * Math.pow(2, retryCount), 4000);
+          console.log(`[puzzle] Retrying in ${delay}ms (attempt ${retryCount + 1}/3)...`);
+          await new Promise(resolve => setTimeout(resolve, delay));
+          if (cancelled) return false;
+          return loadGameData(retryCount + 1);
+        }
+        console.error('[puzzle] Failed to load puzzle after 3 retries');
+        return false;
+      }
+    }
+
     async function init() {
-      await game.init(canvas);
+      try {
+        await game.init(canvas);
+      } catch (err) {
+        console.error('[puzzle] Failed to initialize PixiJS:', err);
+        return;
+      }
       if (cancelled) return;
 
-      // Load game data
-      const [gameData, stencil, state] = await Promise.all([
-        api.games.get(gameSlug),
-        api.games.getStencil(gameSlug),
-        api.games.getState(gameSlug),
-      ]);
-
-      await game.loadPuzzle(gameData.imageUrl, stencil, state);
+      const loaded = await loadGameData();
+      if (!loaded) return;
 
       // Connect socket
       const token = localStorage.getItem('token');
