@@ -63,6 +63,13 @@ export class Game {
   private panStart = { x: 0, y: 0 };
   private boardTransformStart: BoardTransform = { x: 0, y: 0, rotation: 0, scale: 1 };
 
+  // Smooth animation state
+  private targetScale = 1;
+  private targetBoardX = 0;
+  private targetBoardY = 0;
+  private targetTrayScrollX = 0;
+  private animationLerpSpeed = 0.15;
+
   // Input manager
   private inputManager!: InputManager;
   private handleWindowMouseUp?: () => void;
@@ -104,6 +111,37 @@ export class Game {
     this.app.canvas.addEventListener('webglcontextrestored', () => {
       console.log('[game] WebGL context restored, restarting renderer');
       this.app.ticker.start();
+    });
+
+    // Smooth animation loop - only animates scroll wheel zoom/tray scroll
+    this.app.ticker.add(() => {
+      // Skip animation when user is actively panning/rotating
+      if (this.isPanning || this.isRotatingBoard) {
+        this.targetScale = this.boardTransform.scale;
+        this.targetBoardX = this.boardTransform.x;
+        this.targetBoardY = this.boardTransform.y;
+        return;
+      }
+
+      const lerp = this.animationLerpSpeed;
+
+      // Smooth zoom + pan
+      const ds = this.targetScale - this.boardTransform.scale;
+      const dx = this.targetBoardX - this.boardTransform.x;
+      const dy = this.targetBoardY - this.boardTransform.y;
+      if (Math.abs(ds) > 0.0001 || Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+        this.boardTransform.scale += ds * lerp;
+        this.boardTransform.x += dx * lerp;
+        this.boardTransform.y += dy * lerp;
+        this.applyBoardTransform();
+      }
+
+      // Smooth tray scroll
+      const dt = this.targetTrayScrollX - this.trayScrollX;
+      if (Math.abs(dt) > 0.5) {
+        this.trayScrollX += dt * lerp;
+        this.updateTrayPiecePositions();
+      }
     });
 
     // Create container hierarchy
@@ -293,6 +331,12 @@ export class Game {
     this.boardTransform.y -= (boardHeight * scale) / 2;
 
     this.applyBoardTransform();
+
+    // Sync animation targets
+    this.targetScale = this.boardTransform.scale;
+    this.targetBoardX = this.boardTransform.x;
+    this.targetBoardY = this.boardTransform.y;
+    this.targetTrayScrollX = this.trayScrollX;
   }
 
   private updateTrayPiecePositions() {
@@ -668,14 +712,16 @@ export class Game {
       const screenY = e.clientY - rect.top;
 
       if (this.isInTray(screenY)) {
-        // Scroll tray
-        this.trayScrollX += e.deltaY;
-        this.clampTrayScroll();
-        this.updateTrayPiecePositions();
+        // Smooth tray scroll
+        this.targetTrayScrollX += e.deltaY;
+        // Clamp target
+        const trayPieceCount = Array.from(this.pieceInTray.values()).filter((v) => v).length;
+        const maxScroll = Math.max(0, trayPieceCount * this.trayPieceSpacing - this.app.screen.width + this.trayPiecePadding * 2);
+        this.targetTrayScrollX = Math.max(0, Math.min(maxScroll, this.targetTrayScrollX));
       } else {
-        // Zoom board toward cursor
+        // Smooth zoom toward cursor
         const zoomFactor = e.deltaY > 0 ? 0.9 : 1.1;
-        this.zoomAtPoint(screenX, screenY, zoomFactor);
+        this.smoothZoomAtPoint(screenX, screenY, zoomFactor);
       }
     });
 
@@ -913,6 +959,25 @@ export class Game {
     this.boardTransform.y = screenY - worldPos.y * newScale;
 
     this.applyBoardTransform();
+
+    // Sync targets to current state
+    this.targetScale = this.boardTransform.scale;
+    this.targetBoardX = this.boardTransform.x;
+    this.targetBoardY = this.boardTransform.y;
+  }
+
+  private smoothZoomAtPoint(screenX: number, screenY: number, factor: number) {
+    const newScale = Math.max(0.25, Math.min(4, this.targetScale * factor));
+
+    if (newScale === this.targetScale) return;
+
+    // Compute world position under cursor using current transform
+    const worldPos = this.boardContainer.toLocal(new Point(screenX, screenY));
+
+    // Set targets - the ticker loop will lerp toward these
+    this.targetScale = newScale;
+    this.targetBoardX = screenX - worldPos.x * newScale;
+    this.targetBoardY = screenY - worldPos.y * newScale;
   }
 
   private clampTrayScroll() {
@@ -926,6 +991,7 @@ export class Game {
     this.trayScrollX += delta;
     this.clampTrayScroll();
     this.updateTrayPiecePositions();
+    this.targetTrayScrollX = this.trayScrollX;
   }
 
   // Called by InputManager for mobile zoom
@@ -939,6 +1005,8 @@ export class Game {
     this.boardTransform.x += dx;
     this.boardTransform.y += dy;
     this.applyBoardTransform();
+    this.targetBoardX = this.boardTransform.x;
+    this.targetBoardY = this.boardTransform.y;
   }
 
   // Called by InputManager for mobile board rotation
