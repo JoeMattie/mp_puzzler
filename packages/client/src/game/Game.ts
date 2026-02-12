@@ -488,29 +488,8 @@ export class Game {
     }
     const avgPieceWidth = (totalWidth / this.stencil.pieces.length) * trayScale;
 
-    // Get available tray width
-    const trayWidth = this.app.screen.width - (this.trayPiecePadding * 2);
-
-    // Count how many pieces are initially in the tray
-    const trayPieceCount = this.stencil.pieces.length;
-
-    // Calculate spacing to distribute pieces evenly
-    // Total width = (piece count * avgWidth) + (piece count - 1) * spacing
-    // Rearrange: spacing = (trayWidth - piece count * avgWidth) / (piece count - 1)
-
-    if (trayPieceCount <= 1) {
-      return avgPieceWidth * 1.5; // Just add some space for single piece
-    }
-
-    const idealSpacing = (trayWidth - (trayPieceCount * avgPieceWidth)) / (trayPieceCount - 1);
-
-    // Clamp spacing to reasonable bounds
-    // Minimum: pieces touch but don't overlap (avgWidth)
-    // Maximum: nice spacing but not too spread out (avgWidth * 2)
-    const minSpacing = avgPieceWidth;
-    const maxSpacing = avgPieceWidth * 2;
-
-    return Math.max(minSpacing, Math.min(maxSpacing, idealSpacing));
+    // Fixed relative gap: 0.2 * piece diameter between each piece
+    return avgPieceWidth * 1.2;
   }
 
   /**
