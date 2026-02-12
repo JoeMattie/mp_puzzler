@@ -97,7 +97,7 @@ export class Game {
     await this.app.init({
       canvas,
       resizeTo: canvas.parentElement!,
-      backgroundColor: 0x1a1a2e,
+      backgroundColor: 0x0e0e1a,
       antialias: true,
     });
 
@@ -185,9 +185,12 @@ export class Game {
   }
 
   private setupContainers() {
+    this.app.stage.sortableChildren = true;
+
     // Board container - transforms applied here
     this.boardContainer = new Container();
     this.boardContainer.sortableChildren = true;
+    this.boardContainer.zIndex = 0;
     this.app.stage.addChild(this.boardContainer);
 
     // Puzzle outline
@@ -503,6 +506,7 @@ export class Game {
 
     this.puzzleOutline.clear();
     this.puzzleOutline.rect(0, 0, this.stencil.imageWidth, this.stencil.imageHeight);
+    this.puzzleOutline.fill({ color: 0x1a1a2e, alpha: 0.5 });
     this.puzzleOutline.stroke({ color: 0x4fc3f7, alpha: 0.3, width: 2 });
   }
 
@@ -533,8 +537,11 @@ export class Game {
     }
     const avgPieceWidth = totalWidth / this.stencil.pieces.length;
 
-    // Fixed relative gap: 0.2 * piece diameter between each piece
-    return avgPieceWidth * 1.2;
+    // Set padding to half a piece width so first piece doesn't clip the edge
+    this.trayPiecePadding = avgPieceWidth / 2;
+
+    // Fixed relative gap: ~0.14 * piece diameter between each piece
+    return avgPieceWidth * 1.14;
   }
 
   /**
@@ -621,6 +628,9 @@ export class Game {
       this.dragStartedInTray = inTray || false;
       sprite.cursor = 'grabbing';
       sprite.zIndex = 1000;
+
+      // Raise board container above tray while dragging
+      this.boardContainer.zIndex = 10;
 
       // Calculate drag offset in the piece's current container space
       const container = inTray ? this.trayPiecesContainer : this.boardContainer;
@@ -747,6 +757,7 @@ export class Game {
       sprite.cursor = 'grab';
       sprite.zIndex = 0;
       sprite.filters = [];
+      this.boardContainer.zIndex = 0;
 
       // Reset z-index for all pieces in lock group
       for (const groupPieceIndex of this.draggedLockGroup) {

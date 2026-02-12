@@ -9,6 +9,7 @@ export default defineConfig({
   server: {
     port: 5173,
     host: true,
+    hmr: false,
     proxy: {
       '/api': backendUrl,
       '/uploads': backendUrl,
