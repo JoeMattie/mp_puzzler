@@ -11,6 +11,7 @@ export default defineConfig({
     host: true,
     proxy: {
       '/api': backendUrl,
+      '/uploads': backendUrl,
       '/socket.io': {
         target: backendUrl,
         ws: true,

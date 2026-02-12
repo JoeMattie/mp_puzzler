@@ -70,6 +70,9 @@ export class Game {
   private targetTrayScrollX = 0;
   private animationLerpSpeed = 0.15;
 
+  // Piece scale animation state
+  private pieceScaleAnimations: Map<number, { current: number; target: number; speed: number }> = new Map();
+
   // Input manager
   private inputManager!: InputManager;
   private handleWindowMouseUp?: () => void;
@@ -104,8 +107,11 @@ export class Game {
     this.app.canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
       console.warn('[game] WebGL context lost, stopping renderer');
-      this.app.ticker.stop();
-      this.app.renderer.clear();
+      try {
+        this.app.ticker.stop();
+      } catch (err) {
+        console.warn('[game] Failed to stop ticker:', err);
+      }
     });
 
     this.app.canvas.addEventListener('webglcontextrestored', () => {
@@ -141,6 +147,25 @@ export class Game {
       if (Math.abs(dt) > 0.5) {
         this.trayScrollX += dt * lerp;
         this.updateTrayPiecePositions();
+      }
+
+      // Smooth piece scale animations
+      for (const [pieceIndex, anim] of this.pieceScaleAnimations) {
+        const sprite = this.pieces.get(pieceIndex);
+        if (!sprite) {
+          this.pieceScaleAnimations.delete(pieceIndex);
+          continue;
+        }
+
+        const delta = anim.target - anim.current;
+        if (Math.abs(delta) > 0.001) {
+          anim.current += delta * anim.speed;
+          sprite.scale.set(anim.current);
+        } else {
+          // Animation complete
+          sprite.scale.set(anim.target);
+          this.pieceScaleAnimations.delete(pieceIndex);
+        }
       }
     });
 
@@ -304,8 +329,8 @@ export class Game {
     const trayScale = this.calculateTrayScale();
     this.trayPiecesContainer.scale.set(trayScale);
 
-    // Adjust spacing based on scale
-    this.trayPieceSpacing = 100 * trayScale;
+    // Calculate optimal spacing based on piece dimensions and tray width
+    this.trayPieceSpacing = this.calculateTraySpacing(trayScale);
   }
 
   private centerBoard() {
@@ -453,6 +478,71 @@ export class Game {
     return scale;
   }
 
+  private calculateTraySpacing(trayScale: number): number {
+    if (!this.stencil || this.stencil.pieces.length === 0) return 100;
+
+    // Calculate average piece width (scaled)
+    let totalWidth = 0;
+    for (const piece of this.stencil.pieces) {
+      totalWidth += piece.bounds.w;
+    }
+    const avgPieceWidth = (totalWidth / this.stencil.pieces.length) * trayScale;
+
+    // Get available tray width
+    const trayWidth = this.app.screen.width - (this.trayPiecePadding * 2);
+
+    // Count how many pieces are initially in the tray
+    const trayPieceCount = this.stencil.pieces.length;
+
+    // Calculate spacing to distribute pieces evenly
+    // Total width = (piece count * avgWidth) + (piece count - 1) * spacing
+    // Rearrange: spacing = (trayWidth - piece count * avgWidth) / (piece count - 1)
+
+    if (trayPieceCount <= 1) {
+      return avgPieceWidth * 1.5; // Just add some space for single piece
+    }
+
+    const idealSpacing = (trayWidth - (trayPieceCount * avgPieceWidth)) / (trayPieceCount - 1);
+
+    // Clamp spacing to reasonable bounds
+    // Minimum: pieces touch but don't overlap (avgWidth)
+    // Maximum: nice spacing but not too spread out (avgWidth * 2)
+    const minSpacing = avgPieceWidth;
+    const maxSpacing = avgPieceWidth * 2;
+
+    return Math.max(minSpacing, Math.min(maxSpacing, idealSpacing));
+  }
+
+  /**
+   * Animate a piece's scale smoothly from current to target
+   */
+  private animatePieceScale(pieceIndex: number, targetScale: number, duration: number = 250) {
+    const sprite = this.pieces.get(pieceIndex);
+    if (!sprite) return;
+
+    const currentScale = sprite.scale.x;
+
+    // Calculate lerp speed based on duration
+    // At 60fps, we want to reach target in 'duration' ms
+    // Using lerp formula: remaining = initial * (1 - speed)^frames
+    // To reach near-target in N frames: speed ≈ 3 / N (rule of thumb for smooth animation)
+    const framesFor95Percent = (duration / 1000) * 60; // Convert ms to frames at 60fps
+    const speed = Math.min(0.3, 3 / framesFor95Percent); // Cap at 0.3 for stability
+
+    this.pieceScaleAnimations.set(pieceIndex, {
+      current: currentScale,
+      target: targetScale,
+      speed: speed,
+    });
+
+    console.log('[scale-anim] Started animation for piece', pieceIndex, {
+      from: currentScale,
+      to: targetScale,
+      duration: `${duration}ms`,
+      speed: speed,
+    });
+  }
+
   private setupPieceDrag(sprite: Sprite) {
     // Hover highlight
     const hoverFilter = new ColorMatrixFilter();
@@ -551,6 +641,8 @@ export class Game {
 
       // If piece is in tray and cursor moves out, transfer entire lock group to board
       if (inTray && !cursorInTray) {
+        const trayScale = this.calculateTrayScale();
+
         // Transfer ALL pieces in lock group to board
         for (const groupPieceIndex of this.draggedLockGroup) {
           const groupSprite = this.pieces.get(groupPieceIndex);
@@ -558,6 +650,10 @@ export class Game {
             this.trayPiecesContainer.removeChild(groupSprite);
             this.boardContainer.addChild(groupSprite);
             this.pieceInTray.set(groupPieceIndex, false);
+
+            // Animate scale from tray scale to 1.0 (board scale)
+            groupSprite.scale.set(trayScale);
+            this.animatePieceScale(groupPieceIndex, 1.0, 250);
           }
         }
 
@@ -643,6 +739,8 @@ export class Game {
       if (droppedInTrayZone) {
         // Move entire lock group to tray
         if (!inTray) {
+          const trayScale = this.calculateTrayScale();
+
           for (const groupPieceIndex of this.draggedLockGroup) {
             const groupSprite = this.pieces.get(groupPieceIndex);
             if (groupSprite && !this.pieceInTray.get(groupPieceIndex)) {
@@ -659,6 +757,10 @@ export class Game {
                 groupSprite.x = sprite.x + offset.x;
               }
               groupSprite.y = 0;
+
+              // Animate scale from 1.0 (board scale) to tray scale
+              groupSprite.scale.set(1.0);
+              this.animatePieceScale(groupPieceIndex, trayScale, 250);
             }
           }
 
@@ -1182,6 +1284,8 @@ export class Game {
     // No change needed
     if (currentlyInTray === inPanel) return;
 
+    const trayScale = this.calculateTrayScale();
+
     if (inPanel) {
       // Move to tray
       if (sprite.parent === this.boardContainer) {
@@ -1195,6 +1299,10 @@ export class Game {
           sprite.y = 0;
         }
 
+        // Animate scale from 1.0 (board) to tray scale
+        sprite.scale.set(1.0);
+        this.animatePieceScale(pieceIndex, trayScale, 250);
+
         console.log('[sync] Moved piece', pieceIndex, 'to tray at order', panelOrder);
       }
     } else {
@@ -1205,6 +1313,10 @@ export class Game {
         this.pieceInTray.set(pieceIndex, false);
 
         // Position is already set by updatePiecePosition call
+
+        // Animate scale from tray scale to 1.0 (board)
+        sprite.scale.set(trayScale);
+        this.animatePieceScale(pieceIndex, 1.0, 250);
 
         console.log('[sync] Moved piece', pieceIndex, 'to board');
       }
