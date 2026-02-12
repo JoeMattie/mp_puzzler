@@ -782,9 +782,9 @@ export class Game {
               }
               groupSprite.y = 0;
 
-              // Animate scale from 1.0 (board scale) to tray scale
-              groupSprite.scale.set(1.0);
-              this.animatePieceScale(groupPieceIndex, trayScale, 250);
+              // Animate scale: start at 1/trayScale (preserves visual size from board) → 1.0 (tray local)
+              groupSprite.scale.set(1.0 / trayScale);
+              this.animatePieceScale(groupPieceIndex, 1.0, 250);
             }
           }
 
@@ -1323,9 +1323,9 @@ export class Game {
           sprite.y = 0;
         }
 
-        // Animate scale from 1.0 (board) to tray scale
-        sprite.scale.set(1.0);
-        this.animatePieceScale(pieceIndex, trayScale, 250);
+        // Animate scale: start at 1/trayScale (preserves visual size from board) → 1.0 (tray local)
+        sprite.scale.set(1.0 / trayScale);
+        this.animatePieceScale(pieceIndex, 1.0, 250);
 
         console.log('[sync] Moved piece', pieceIndex, 'to tray at order', panelOrder);
       }
