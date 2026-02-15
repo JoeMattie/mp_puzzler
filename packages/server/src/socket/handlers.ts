@@ -1,9 +1,43 @@
 // packages/server/src/socket/handlers.ts
 import { Server, Socket } from 'socket.io';
-import type { ServerToClientEvents, ClientToServerEvents } from '@mp-puzzler/shared';
+import type { ServerToClientEvents, ClientToServerEvents, Stencil } from '@mp-puzzler/shared';
 import { getSessionFromToken } from '../services/auth.js';
-import { checkSnap } from '../services/snap.js';
+import { checkSnapGroup } from '../services/snap.js';
 import { prisma } from '../lib/prisma.js';
+
+/**
+ * Compute positions for all pieces in a lock group based on one anchor piece's position.
+ * Uses centroid offsets (sprite positions use anchor 0.5 = centroid), rotated by anchor's rotation.
+ */
+function computeGroupPositions(
+  stencil: Stencil,
+  anchorIndex: number,
+  anchorX: number,
+  anchorY: number,
+  anchorRotation: number,
+  groupIndices: number[]
+): { pieceIndex: number; x: number; y: number; rotation: number }[] {
+  const anchorCentroid = stencil.pieces[anchorIndex].centroid;
+  const cos = Math.cos(anchorRotation);
+  const sin = Math.sin(anchorRotation);
+
+  return groupIndices.map((idx) => {
+    if (idx === anchorIndex) {
+      return { pieceIndex: idx, x: anchorX, y: anchorY, rotation: anchorRotation };
+    }
+    const pieceCentroid = stencil.pieces[idx].centroid;
+    const dx = pieceCentroid.x - anchorCentroid.x;
+    const dy = pieceCentroid.y - anchorCentroid.y;
+    const rotatedDx = dx * cos - dy * sin;
+    const rotatedDy = dx * sin + dy * cos;
+    return {
+      pieceIndex: idx,
+      x: anchorX + rotatedDx,
+      y: anchorY + rotatedDy,
+      rotation: anchorRotation,
+    };
+  });
+}
 
 // Track piece ownership: gameId -> pieceIndex -> sessionId
 const pieceOwners = new Map<string, Map<number, string>>();
@@ -114,12 +148,13 @@ export function registerSocketHandlers(
     });
 
     // Handle piece move
-    socket.on('piece:move', ({ pieceIndex, x, y }) => {
+    socket.on('piece:move', ({ pieceIndex, x, y, groupPositions }) => {
       socket.to(`game:${gameSlug}`).emit('piece:moved', {
         pieceIndex,
         x,
         y,
         byPlayer: sessionId,
+        groupPositions,
       });
     });
 
@@ -166,7 +201,23 @@ export function registerSocketHandlers(
 
       // Only check snap if NOT in panel
       if (!inPanel) {
-        const result = await checkSnap(gameId, pieceIndex, x, y, rotation);
+        // Build positions for all group members
+        const gameWithPuzzle = await prisma.game.findUnique({
+          where: { id: gameId },
+          include: { puzzle: true },
+        });
+        const groupPositionsMap = new Map<number, { x: number; y: number }>();
+        groupPositionsMap.set(pieceIndex, { x, y });
+
+        if (gameWithPuzzle && lockGroupPieces.length > 1) {
+          const stencil = gameWithPuzzle.puzzle.stencilData as unknown as Stencil;
+          const positions = computeGroupPositions(stencil, pieceIndex, x, y, rotation, lockGroupPieces);
+          for (const pos of positions) {
+            groupPositionsMap.set(pos.pieceIndex, { x: pos.x, y: pos.y });
+          }
+        }
+
+        const result = await checkSnapGroup(gameId, pieceIndex, x, y, rotation, groupPositionsMap);
         snapResult = result;
         finalX = result.newPosition.x;
         finalY = result.newPosition.y;
@@ -184,17 +235,45 @@ export function registerSocketHandlers(
         panelOrder = (maxOrder._max.panelOrder ?? -1) + 1;
       }
 
-      // Save position
-      await prisma.pieceState.update({
-        where: { gameId_pieceIndex: { gameId, pieceIndex } },
-        data: {
-          x: finalX,
-          y: finalY,
-          rotation: finalRotation,
-          inPanel,
-          panelOrder,
-        },
-      });
+      // Compute group positions for all lock group members
+      let groupPositions: { pieceIndex: number; x: number; y: number; rotation: number }[] | undefined;
+
+      // Get the lock group AFTER snap (snap may have merged groups)
+      const finalLockGroupPieces = snapResult.snapped ? snapResult.newLockGroup : lockGroupPieces;
+
+      if (finalLockGroupPieces.length > 1 && !inPanel) {
+        // Load stencil to compute positions
+        const gameWithPuzzle = await prisma.game.findUnique({
+          where: { id: gameId },
+          include: { puzzle: true },
+        });
+        if (gameWithPuzzle) {
+          const stencil = gameWithPuzzle.puzzle.stencilData as unknown as Stencil;
+          groupPositions = computeGroupPositions(stencil, pieceIndex, finalX, finalY, finalRotation, finalLockGroupPieces);
+
+          // Batch update all group members in DB
+          await Promise.all(
+            groupPositions.map((pos) =>
+              prisma.pieceState.update({
+                where: { gameId_pieceIndex: { gameId, pieceIndex: pos.pieceIndex } },
+                data: { x: pos.x, y: pos.y, rotation: pos.rotation, inPanel, panelOrder: pos.pieceIndex === pieceIndex ? panelOrder : null },
+              })
+            )
+          );
+        }
+      } else {
+        // Single piece or in panel — just save the grabbed piece
+        await prisma.pieceState.update({
+          where: { gameId_pieceIndex: { gameId, pieceIndex } },
+          data: {
+            x: finalX,
+            y: finalY,
+            rotation: finalRotation,
+            inPanel,
+            panelOrder,
+          },
+        });
+      }
 
       callback({
         x: finalX,
@@ -202,7 +281,8 @@ export function registerSocketHandlers(
         rotation: finalRotation,
         snapped: snapResult.snapped,
         edges: snapResult.snappedEdges,
-        lockGroup: snapResult.snapped ? snapResult.newLockGroup : undefined,
+        lockGroup: finalLockGroupPieces.length > 1 ? finalLockGroupPieces : undefined,
+        groupPositions,
       });
 
       socket.to(`game:${gameSlug}`).emit('piece:dropped', {
@@ -211,9 +291,10 @@ export function registerSocketHandlers(
         y: finalY,
         rotation: finalRotation,
         snapped: snapResult.snapped,
-        newLockGroup: snapResult.snapped ? snapResult.newLockGroup : null,
+        newLockGroup: finalLockGroupPieces.length > 1 ? finalLockGroupPieces : null,
         inPanel,
         panelOrder,
+        groupPositions,
       });
 
       if (snapResult.snapped) {
@@ -257,6 +338,24 @@ export function registerSocketHandlers(
         emoji,
         x,
         y,
+      });
+    });
+
+    // Handle tray shuffle
+    socket.on('tray:shuffle', async ({ order }) => {
+      // Update panelOrder in DB for each piece in the new order
+      await Promise.all(
+        order.map((pieceIndex, idx) =>
+          prisma.pieceState.update({
+            where: { gameId_pieceIndex: { gameId, pieceIndex } },
+            data: { panelOrder: idx },
+          })
+        )
+      );
+
+      socket.to(`game:${gameSlug}`).emit('tray:shuffled', {
+        order,
+        byPlayer: sessionId,
       });
     });
 

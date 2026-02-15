@@ -106,15 +106,14 @@ export function Home() {
                 </button>
                 <button
                   onClick={() => handleDelete(game.urlSlug)}
-                  disabled={game.playerCount > 0}
                   style={{
                     padding: '8px 16px',
-                    background: game.playerCount > 0 ? '#ccc' : '#dc3545',
+                    background: '#dc3545',
                     color: 'white',
                     border: 'none',
-                    cursor: game.playerCount > 0 ? 'not-allowed' : 'pointer',
+                    cursor: 'pointer',
                   }}
-                  title={game.playerCount > 0 ? 'Cannot delete while players are connected' : 'Delete game'}
+                  title="Delete game"
                 >
                   Delete
                 </button>

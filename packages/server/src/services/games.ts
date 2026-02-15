@@ -4,6 +4,7 @@ import { generateClassicStencil } from './stencil/index.js';
 import type { CreateGameInput, Stencil } from '@mp-puzzler/shared';
 import { prisma } from '../lib/prisma.js';
 import { getGamePlayerCount } from '../socket/handlers.js';
+import { getIO } from '../socket/index.js';
 
 export async function createGame(input: CreateGameInput, sessionId: string) {
   const image = await prisma.image.findUnique({ where: { id: input.imageId } });
@@ -191,11 +192,8 @@ export async function deleteGame(slug: string): Promise<{ success: boolean; erro
     return { success: false, error: 'Game not found' };
   }
 
-  // Check if players are connected
-  const playerCount = getGamePlayerCount(game.id);
-  if (playerCount > 0) {
-    return { success: false, error: 'Cannot delete game while players are connected' };
-  }
+  // Notify connected players before deleting
+  getIO().to(`game:${slug}`).emit('game:deleted');
 
   // Delete in order: EdgeState, PieceState, Game, then Puzzle
   await prisma.edgeState.deleteMany({ where: { gameId: game.id } });

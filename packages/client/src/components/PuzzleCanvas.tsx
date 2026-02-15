@@ -1,5 +1,6 @@
 // packages/client/src/components/PuzzleCanvas.tsx
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { io, Socket } from 'socket.io-client';
 import type { ServerToClientEvents, ClientToServerEvents } from '@mp-puzzler/shared';
 import { Game } from '../game/Game';
@@ -13,6 +14,13 @@ export function PuzzleCanvas({ gameSlug }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gameRef = useRef<Game | null>(null);
   const socketRef = useRef<Socket<ServerToClientEvents, ClientToServerEvents> | null>(null);
+  const [deleted, setDeleted] = useState(false);
+  const [completed, setCompleted] = useState(false);
+  const [trayVisible, setTrayVisible] = useState(true);
+  const [progress, setProgress] = useState({ placed: 0, total: 0 });
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const isMobile = 'ontouchstart' in window;
+  const navigate = useNavigate();
 
   useEffect(() => {
     if (!canvasRef.current) return;
@@ -73,8 +81,8 @@ export function PuzzleCanvas({ gameSlug }: Props) {
         onPieceGrab: (pieceIndex) => {
           socket.emit('piece:grab', { pieceIndex });
         },
-        onPieceMove: (pieceIndex, x, y) => {
-          socket.emit('piece:move', { pieceIndex, x, y });
+        onPieceMove: (pieceIndex, x, y, groupPositions) => {
+          socket.emit('piece:move', { pieceIndex, x, y, groupPositions });
         },
         onPieceDrop: (pieceIndex, x, y, rotation, inPanel) => {
           socket.emit('piece:drop', { pieceIndex, x, y, rotation, inPanel }, (response) => {
@@ -83,59 +91,88 @@ export function PuzzleCanvas({ gameSlug }: Props) {
               return;
             }
 
-            // Apply snap correction
-            if (response.snapped) {
-              if (response.x !== undefined || response.y !== undefined || response.rotation !== undefined) {
-                const correctedX = response.x ?? x;
-                const correctedY = response.y ?? y;
-                const correctedRotation = response.rotation ?? rotation;
-
-                game.updatePiecePosition(pieceIndex, correctedX, correctedY);
-                game.updatePieceRotation(pieceIndex, correctedRotation);
-
-                console.log('[snap] Applied correction:', {
-                  original: { x, y, rotation },
-                  corrected: { x: correctedX, y: correctedY, rotation: correctedRotation },
-                });
-              }
-
-              // Update lock group for local player
-              if (response.lockGroup) {
-                game.updateLockGroupFromServer(response.lockGroup);
-              }
+            // Apply group positions from server (authoritative)
+            if (response.groupPositions) {
+              game.applyGroupPositions(response.groupPositions);
+            } else if (response.x !== undefined || response.y !== undefined || response.rotation !== undefined) {
+              // Single piece correction
+              game.updatePiecePosition(pieceIndex, response.x ?? x, response.y ?? y);
+              game.updatePieceRotation(pieceIndex, response.rotation ?? rotation);
             }
+
+            // Always sync lock group from server
+            if (response.lockGroup) {
+              game.updateLockGroupFromServer(response.lockGroup);
+              game.playSnapShockwave(response.lockGroup);
+            }
+
+            game.updateSnapOverlay();
           });
         },
         onPieceRotate: (pieceIndex, rotation) => {
           socket.emit('piece:rotate', { pieceIndex, rotation });
+        },
+        onTrayShuffle: (order) => {
+          socket.emit('tray:shuffle', { order });
+        },
+        onProgressUpdate: (placed, total) => {
+          setProgress({ placed, total });
+        },
+        onTrayToggle: (visible) => {
+          setTrayVisible(visible);
         },
       });
 
       // Handle socket events
       socket.on('piece:grabbed', ({ pieceIndex, lockGroup, byPlayer }) => {
         game.updateLockGroupFromServer(lockGroup);
+        game.raisePieces(lockGroup);
       });
 
-      socket.on('piece:moved', ({ pieceIndex, x, y }) => {
-        game.updatePiecePosition(pieceIndex, x, y);
+      socket.on('piece:moved', ({ pieceIndex, x, y, groupPositions }) => {
+        if (groupPositions) {
+          for (const pos of groupPositions) {
+            game.updatePiecePosition(pos.pieceIndex, pos.x, pos.y);
+          }
+        } else {
+          game.updatePiecePosition(pieceIndex, x, y);
+        }
       });
 
       socket.on('piece:rotated', ({ pieceIndex, rotation }) => {
         game.updatePieceRotation(pieceIndex, rotation);
       });
 
-      socket.on('piece:dropped', ({ pieceIndex, x, y, rotation, snapped, newLockGroup, inPanel, panelOrder }) => {
-        game.updatePiecePosition(pieceIndex, x, y);
-        game.updatePieceRotation(pieceIndex, rotation);
+      socket.on('piece:dropped', ({ pieceIndex, x, y, rotation, snapped, newLockGroup, inPanel, panelOrder, groupPositions }) => {
+        // Lower all pieces involved (the dropped piece + its group)
+        const droppedPieces = groupPositions
+          ? groupPositions.map(p => p.pieceIndex)
+          : [pieceIndex];
+        game.lowerPieces(droppedPieces);
+
+        if (groupPositions) {
+          game.applyGroupPositions(groupPositions);
+        } else {
+          game.updatePiecePosition(pieceIndex, x, y);
+          game.updatePieceRotation(pieceIndex, rotation);
+        }
         game.updatePieceContainer(pieceIndex, inPanel, panelOrder);
 
-        if (snapped && newLockGroup) {
+        if (newLockGroup) {
           game.updateLockGroupFromServer(newLockGroup);
+          game.lowerPieces(newLockGroup);
         }
+
+        game.updateSnapOverlay();
+      });
+
+      socket.on('tray:shuffled', ({ order }) => {
+        game.applyTrayOrder(order);
       });
 
       socket.on('piece:snapped', ({ edges, lockGroup }) => {
         game.updateLockGroupFromServer(lockGroup);
+        game.playSnapShockwave(lockGroup);
       });
 
       // Handle cursor presence events
@@ -152,6 +189,14 @@ export function PuzzleCanvas({ gameSlug }: Props) {
           game.addCursor(playerId, displayName);
         }
         game.updateCursor(playerId, x, y);
+      });
+
+      socket.on('game:deleted', () => {
+        setDeleted(true);
+      });
+
+      socket.on('game:completed', () => {
+        setCompleted(true);
       });
 
       // Broadcast local cursor position in board space
@@ -177,31 +222,163 @@ export function PuzzleCanvas({ gameSlug }: Props) {
     };
   }, [gameSlug]);
 
+  useEffect(() => {
+    const onChange = () => setIsFullscreen(!!document.fullscreenElement);
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, []);
+
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen();
+    } else {
+      document.documentElement.requestFullscreen();
+    }
+  };
+
   return (
     <div style={{ position: 'relative', width: '100%', height: '100%' }}>
       <canvas
         ref={canvasRef}
         style={{ width: '100%', height: '100%', display: 'block' }}
       />
-      <button
-        onClick={() => gameRef.current?.shuffleTray()}
-        style={{
+      {progress.total > 0 && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 8,
+            right: 8,
+            background: 'rgba(0, 0, 0, 0.55)',
+            borderRadius: '6px',
+            padding: '6px 10px',
+            zIndex: 10,
+            minWidth: '90px',
+            pointerEvents: 'none',
+          }}
+        >
+          <div style={{ color: '#fff', fontSize: '12px', textAlign: 'center', marginBottom: '4px' }}>
+            {progress.placed} / {progress.total} pieces
+          </div>
+          <div style={{ background: 'rgba(255, 255, 255, 0.15)', borderRadius: '2px', height: '4px', overflow: 'hidden' }}>
+            <div
+              style={{
+                background: '#4fc3f7',
+                height: '100%',
+                width: `${(progress.placed / progress.total) * 100}%`,
+                borderRadius: '2px',
+                transition: 'width 0.3s ease',
+              }}
+            />
+          </div>
+        </div>
+      )}
+      {isMobile && (
+        <button
+          onClick={toggleFullscreen}
+          style={{
+            position: 'absolute',
+            top: 8,
+            left: 8,
+            padding: '4px 8px',
+            fontSize: '16px',
+            background: 'rgba(0,0,0,0.55)',
+            color: '#ccc',
+            border: 'none',
+            borderRadius: '6px',
+            cursor: 'pointer',
+            zIndex: 10,
+            lineHeight: 1,
+          }}
+          title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+        >
+          {isFullscreen ? '\u2716' : '\u26F6'}
+        </button>
+      )}
+      {trayVisible && (
+        <button
+          onClick={() => gameRef.current?.shuffleTray()}
+          style={{
+            position: 'absolute',
+            bottom: 92,
+            left: 8,
+            padding: '4px 10px',
+            fontSize: '13px',
+            background: 'rgba(255,255,255,0.12)',
+            color: '#ccc',
+            border: '1px solid rgba(255,255,255,0.2)',
+            borderRadius: '4px',
+            cursor: 'pointer',
+            zIndex: 10,
+          }}
+          title="Shuffle tray pieces"
+        >
+          &#x27F3; Shuffle
+        </button>
+      )}
+      {completed && (
+        <div style={{
           position: 'absolute',
-          bottom: 92,
-          left: 8,
-          padding: '4px 10px',
-          fontSize: '13px',
-          background: 'rgba(255,255,255,0.12)',
-          color: '#ccc',
-          border: '1px solid rgba(255,255,255,0.2)',
-          borderRadius: '4px',
-          cursor: 'pointer',
-          zIndex: 10,
-        }}
-        title="Shuffle tray pieces"
-      >
-        ⟳ Shuffle
-      </button>
+          inset: 0,
+          background: 'rgba(0, 0, 0, 0.75)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 100,
+        }}>
+          <div style={{
+            background: '#1a1a2e',
+            border: '1px solid rgba(255, 255, 255, 0.15)',
+            borderRadius: '12px',
+            padding: '32px 40px',
+            textAlign: 'center',
+            maxWidth: '400px',
+          }}>
+            <h2 style={{ margin: '0 0 12px', color: '#fff' }}>Puzzle Complete!</h2>
+            <p style={{ color: '#999', margin: '0 0 24px' }}>
+              Congratulations! You solved the puzzle together.
+            </p>
+            <button
+              className="btn-primary"
+              onClick={() => navigate('/')}
+              style={{ padding: '10px 24px' }}
+            >
+              Back to Lobby
+            </button>
+          </div>
+        </div>
+      )}
+      {deleted && (
+        <div style={{
+          position: 'absolute',
+          inset: 0,
+          background: 'rgba(0, 0, 0, 0.75)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 100,
+        }}>
+          <div style={{
+            background: '#1a1a2e',
+            border: '1px solid rgba(255, 255, 255, 0.15)',
+            borderRadius: '12px',
+            padding: '32px 40px',
+            textAlign: 'center',
+            maxWidth: '400px',
+          }}>
+            <h2 style={{ margin: '0 0 12px', color: '#fff' }}>Game Deleted</h2>
+            <p style={{ color: '#999', margin: '0 0 24px' }}>
+              This game has been deleted by another player.
+            </p>
+            <button
+              className="btn-primary"
+              onClick={() => navigate('/')}
+              style={{ padding: '10px 24px' }}
+            >
+              Return to Lobby
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

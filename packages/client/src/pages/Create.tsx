@@ -4,7 +4,7 @@ import { useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
 import { useAuth } from '../stores/auth';
 
-const PIECE_COUNTS = [25, 200, 300, 400, 500, 600, 700, 800, 900];
+const PIECE_COUNTS = [6, 25, 200, 300, 400, 500, 600, 700, 800, 900];
 
 type ImageItem = {
   id: string;
@@ -19,7 +19,7 @@ export function Create() {
   const sessionId = useAuth((state) => state.sessionId);
   const [images, setImages] = useState<ImageItem[]>([]);
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
-  const [pieceCount, setPieceCount] = useState(400);
+  const [pieceCount, setPieceCount] = useState(6);
   const [tileType, setTileType] = useState('classic');
   const [isCreating, setIsCreating] = useState(false);
   const [isUploading, setIsUploading] = useState(false);

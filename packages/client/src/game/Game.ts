@@ -1,5 +1,6 @@
 // packages/client/src/game/Game.ts
-import { Application, Container, Sprite, Texture, Rectangle, Graphics, Text, TextStyle, ColorMatrixFilter, Point, Polygon } from 'pixi.js';
+import { Application, Container, Sprite, Texture, Rectangle, Graphics, Text, TextStyle, ColorMatrixFilter, Point, Polygon, Filter } from 'pixi.js';
+import { OutlineFilter, ShockwaveFilter } from 'pixi-filters';
 import type { Stencil, GameState } from '@mp-puzzler/shared';
 import { generateSpriteSheet, GeneratedSpriteSheet } from './SpriteSheetGenerator';
 import { InputManager } from './InputManager';
@@ -37,6 +38,11 @@ export class Game {
   private trayScrollX = 0;
   private trayPieceSpacing = 100;
   private trayPiecePadding = 60;
+  private trayVisible = true;
+  private targetTrayY = 0;
+  private trayToggleButton!: Container;
+  private trayToggleLabel!: Text;
+  private trayToggleHeight = 24;
 
   // Drag state
   private isDragging = false;
@@ -45,6 +51,22 @@ export class Game {
   private dragStartedInTray = false;
   private draggedLockGroup: number[] = [];
   private lockGroupOffsets: Map<number, { x: number; y: number }> = new Map();
+
+  // Snap outline filters applied directly to piece sprites
+  private outlineFilterGreen!: OutlineFilter;
+  private outlineFilterCyan!: OutlineFilter;
+  private pieceOutlineState: Map<number, 'green' | 'cyan' | null> = new Map();
+
+  // Pen rotation arc UI
+  private rotationArcContainer: Container | null = null;
+  private arcDot: Graphics | null = null;
+  private arcRadius = 0;
+  arcFingerRotating = false; // public so InputManager can check
+  private arcLastAngle = 0;
+  private arcTouchHandler: ((e: TouchEvent) => void) | null = null;
+  private arcTouchMoveHandler: ((e: TouchEvent) => void) | null = null;
+  private arcTouchEndHandler: ((e: TouchEvent) => void) | null = null;
+  arcActive = false; // public: true when pen arc is showing
 
   // Debug state
   private debugMode = false;
@@ -79,9 +101,12 @@ export class Game {
 
   // Event handlers
   private onPieceGrab?: (pieceIndex: number) => void;
-  private onPieceMove?: (pieceIndex: number, x: number, y: number) => void;
+  private onPieceMove?: (pieceIndex: number, x: number, y: number, groupPositions?: { pieceIndex: number; x: number; y: number }[]) => void;
   private onPieceDrop?: (pieceIndex: number, x: number, y: number, rotation: number, inPanel: boolean) => void;
   private onPieceRotate?: (pieceIndex: number, rotation: number) => void;
+  private onProgressUpdate?: (placed: number, total: number) => void;
+  private onTrayShuffle?: (order: number[]) => void;
+  private onTrayToggle?: (visible: boolean) => void;
 
   // Lifecycle
   private initialized = false;
@@ -142,6 +167,14 @@ export class Game {
         this.applyBoardTransform();
       }
 
+      // Smooth tray slide (show/hide)
+      const dty = this.targetTrayY - this.trayContainer.y;
+      if (Math.abs(dty) > 0.5) {
+        this.trayContainer.y += dty * lerp;
+      } else if (Math.abs(dty) > 0) {
+        this.trayContainer.y = this.targetTrayY;
+      }
+
       // Smooth tray scroll
       const dt = this.targetTrayScrollX - this.trayScrollX;
       if (Math.abs(dt) > 0.5) {
@@ -197,6 +230,20 @@ export class Game {
     this.puzzleOutline = new Graphics();
     this.boardContainer.addChild(this.puzzleOutline);
 
+    // Outline filters for snap glow (applied directly to piece sprites)
+    this.outlineFilterGreen = new OutlineFilter({
+      thickness: 1.5,
+      color: 0x66ff99,
+      alpha: 0.6,
+      quality: 0.3,
+    });
+    this.outlineFilterCyan = new OutlineFilter({
+      thickness: 1.5,
+      color: 0x4fc3f7,
+      alpha: 0.6,
+      quality: 0.3,
+    });
+
     // Tray container - fixed to bottom
     this.trayContainer = new Container();
     this.app.stage.addChild(this.trayContainer);
@@ -208,6 +255,38 @@ export class Game {
     // Tray pieces container (for scrolling)
     this.trayPiecesContainer = new Container();
     this.trayContainer.addChild(this.trayPiecesContainer);
+
+    // Tray toggle button (sits at top of tray container)
+    this.trayToggleButton = new Container();
+    this.trayToggleButton.eventMode = 'static';
+    this.trayToggleButton.cursor = 'pointer';
+    this.trayToggleButton.zIndex = 10;
+
+    const toggleBg = new Graphics();
+    toggleBg.roundRect(-30, -this.trayToggleHeight, 60, this.trayToggleHeight, 6);
+    toggleBg.fill({ color: 0x161628, alpha: 0.95 });
+    toggleBg.roundRect(-30, -this.trayToggleHeight, 60, this.trayToggleHeight, 6);
+    toggleBg.stroke({ color: 0x4fc3f7, alpha: 0.5, width: 1 });
+    this.trayToggleButton.addChild(toggleBg);
+
+    this.trayToggleLabel = new Text({
+      text: '\u25BC',
+      style: new TextStyle({
+        fontSize: 12,
+        fill: 0x4fc3f7,
+        fontFamily: 'sans-serif',
+      }),
+    });
+    this.trayToggleLabel.anchor.set(0.5);
+    this.trayToggleLabel.y = -this.trayToggleHeight / 2;
+    this.trayToggleButton.addChild(this.trayToggleLabel);
+
+    this.trayToggleButton.on('pointerdown', (e) => {
+      e.stopPropagation();
+      this.toggleTray();
+    });
+
+    this.trayContainer.addChild(this.trayToggleButton);
 
     // Initial tray render
     this.renderTrayBackground();
@@ -221,7 +300,7 @@ export class Game {
 
     // Semi-transparent dark background
     this.trayBackground.rect(0, height - this.trayHeight, width, this.trayHeight);
-    this.trayBackground.fill({ color: 0x0d0d1a, alpha: 0.9 });
+    this.trayBackground.fill({ color: 0x161628, alpha: 0.9 });
 
     // Top border
     this.trayBackground.rect(0, height - this.trayHeight, width, 2);
@@ -229,6 +308,14 @@ export class Game {
 
     // Position tray pieces container
     this.trayPiecesContainer.y = height - this.trayHeight / 2;
+
+    // Position toggle button centered at top of tray
+    this.trayToggleButton.x = width / 2;
+    this.trayToggleButton.y = height - this.trayHeight;
+
+    // Set targetTrayY based on current visibility
+    this.targetTrayY = this.trayVisible ? 0 : this.trayHeight;
+    this.trayContainer.y = this.targetTrayY;
   }
 
   private handleResize = () => {
@@ -256,6 +343,7 @@ export class Game {
 
   // Check if point is in tray area
   isInTray(screenY: number): boolean {
+    if (!this.trayVisible) return false;
     return screenY > this.app.screen.height - this.trayHeight;
   }
 
@@ -315,8 +403,8 @@ export class Game {
         this.trayPiecesContainer.addChild(sprite);
       } else {
         this.pieceInTray.set(frame.pieceIndex, false);
-        sprite.x = pieceState.x + piece.bounds.w / 2;
-        sprite.y = pieceState.y + piece.bounds.h / 2;
+        sprite.x = pieceState.x;
+        sprite.y = pieceState.y;
         sprite.rotation = pieceState.rotation;
         this.boardContainer.addChild(sprite);
       }
@@ -335,6 +423,9 @@ export class Game {
 
     // Draw puzzle outline
     this.drawPuzzleOutline();
+
+    // Draw snap overlay for any already-snapped pieces
+    this.updateSnapOverlay();
   }
 
   private centerBoard() {
@@ -414,6 +505,23 @@ export class Game {
     this.trayScrollX = 0;
     this.targetTrayScrollX = 0;
     this.updateTrayPiecePositions();
+
+    // Emit new order to server
+    const order = trayPieces.map(p => p.pieceIndex);
+    this.onTrayShuffle?.(order);
+  }
+
+  /**
+   * Apply a tray order received from another player
+   */
+  applyTrayOrder(order: number[]) {
+    for (let i = 0; i < order.length; i++) {
+      const sprite = this.pieces.get(order[i]);
+      if (sprite && this.pieceInTray.get(order[i])) {
+        sprite.x = this.trayPiecePadding + i * this.trayPieceSpacing;
+        sprite.y = 0;
+      }
+    }
   }
 
   private getPiecesWithMatchingEdges(pieceIndex: number): number[] {
@@ -510,6 +618,94 @@ export class Game {
     this.puzzleOutline.stroke({ color: 0x4fc3f7, alpha: 0.3, width: 2 });
   }
 
+  /**
+   * Update snap glow using shadow-only sprite copies below pieces.
+   * Shadow sprites follow piece positions and use DropShadowFilter with shadowOnly.
+   * - Green glow: pieces at their absolute correct position
+   * - Cyan glow: pieces in a lock group (2+ members) but not all at correct position
+   */
+  updateSnapOverlay() {
+    if (!this.stencil) return;
+
+    const pieces = this.stencil.pieces;
+    const THRESHOLD = 0.5;
+
+    // Find which pieces are at their absolute correct position
+    const snappedSet = new Set<number>();
+    for (const [pieceIndex, sprite] of this.pieces) {
+      if (this.pieceInTray.get(pieceIndex)) continue;
+      const piece = pieces[pieceIndex];
+      if (!piece) continue;
+
+      const dx = sprite.x - piece.centroid.x;
+      const dy = sprite.y - piece.centroid.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const rotDiff = Math.abs(sprite.rotation % (Math.PI * 2));
+      const rotDiffWrapped = Math.min(rotDiff, Math.PI * 2 - rotDiff);
+
+      if (dist < THRESHOLD && rotDiffWrapped < 0.01) {
+        snappedSet.add(pieceIndex);
+      }
+    }
+
+    this.onProgressUpdate?.(snappedSet.size, pieces.length);
+
+    // Build lock groups: map groupId -> set of piece indices
+    const lockGroups = new Map<number, Set<number>>();
+    for (const [pieceIndex, groupId] of this.pieceLockGroups) {
+      if (groupId == null) continue;
+      if (!lockGroups.has(groupId)) lockGroups.set(groupId, new Set());
+      lockGroups.get(groupId)!.add(pieceIndex);
+    }
+
+    // Determine which pieces are in non-absolute lock groups (2+ members, not all snapped)
+    const cyanPieces = new Set<number>();
+    for (const [, members] of lockGroups) {
+      if (members.size < 2) continue;
+      let allSnapped = true;
+      for (const idx of members) {
+        if (!snappedSet.has(idx)) { allSnapped = false; break; }
+      }
+      if (!allSnapped) {
+        for (const idx of members) {
+          cyanPieces.add(idx);
+        }
+      }
+    }
+
+    // Apply outline filters directly to piece sprites
+    for (const [pieceIndex] of this.pieces) {
+      if (this.pieceInTray.get(pieceIndex)) {
+        this.pieceOutlineState.set(pieceIndex, null);
+        continue;
+      }
+
+      if (snappedSet.has(pieceIndex)) {
+        this.pieceOutlineState.set(pieceIndex, 'green');
+      } else if (cyanPieces.has(pieceIndex)) {
+        this.pieceOutlineState.set(pieceIndex, 'cyan');
+      } else {
+        this.pieceOutlineState.set(pieceIndex, null);
+      }
+
+      // Apply filter (preserving hover filter if present)
+      this.applyPieceFilters(pieceIndex);
+    }
+  }
+
+  private applyPieceFilters(pieceIndex: number) {
+    const sprite = this.pieces.get(pieceIndex);
+    if (!sprite) return;
+    const outlineState = this.pieceOutlineState.get(pieceIndex);
+    if (outlineState === 'green') {
+      sprite.filters = [this.outlineFilterGreen];
+    } else if (outlineState === 'cyan') {
+      sprite.filters = [this.outlineFilterCyan];
+    } else {
+      sprite.filters = [];
+    }
+  }
+
   private calculateTrayScale(): number {
     if (!this.stencil || this.stencil.pieces.length === 0) return 1;
 
@@ -581,12 +777,14 @@ export class Game {
 
     sprite.on('pointerover', () => {
       if (!this.isDragging) {
-        sprite.filters = [hoverFilter];
+        const pi = (sprite as any).pieceIndex;
+        const outline = this.pieceOutlineState.get(pi);
+        const outlineFilter = outline === 'green' ? this.outlineFilterGreen : outline === 'cyan' ? this.outlineFilterCyan : null;
+        sprite.filters = outlineFilter ? [hoverFilter, outlineFilter] : [hoverFilter];
 
         // Debug mode: highlight pieces with matching edges
         if (this.debugMode) {
-          const pieceIndex = (sprite as any).pieceIndex;
-          const matchingPieces = this.getPiecesWithMatchingEdges(pieceIndex);
+          const matchingPieces = this.getPiecesWithMatchingEdges(pi);
           for (const matchIdx of matchingPieces) {
             const matchSprite = this.pieces.get(matchIdx);
             if (matchSprite && matchSprite !== sprite) {
@@ -599,17 +797,14 @@ export class Game {
 
     sprite.on('pointerout', () => {
       if (!this.isDragging) {
-        sprite.filters = [];
+        const pi = (sprite as any).pieceIndex;
+        this.applyPieceFilters(pi);
 
         // Debug mode: clear matching piece highlights
         if (this.debugMode) {
-          const pieceIndex = (sprite as any).pieceIndex;
-          const matchingPieces = this.getPiecesWithMatchingEdges(pieceIndex);
+          const matchingPieces = this.getPiecesWithMatchingEdges(pi);
           for (const matchIdx of matchingPieces) {
-            const matchSprite = this.pieces.get(matchIdx);
-            if (matchSprite) {
-              matchSprite.filters = [];
-            }
+            this.applyPieceFilters(matchIdx);
           }
         }
       }
@@ -664,6 +859,11 @@ export class Game {
       });
 
       this.onPieceGrab?.(pieceIndex);
+
+      // Show rotation arc for pen input
+      if (e.pointerType === 'pen') {
+        this.showRotationArc(sprite);
+      }
     });
 
     sprite.on('globalpointermove', (e) => {
@@ -744,7 +944,19 @@ export class Game {
         }
       }
 
-      this.onPieceMove?.(pieceIndex, sprite.x, sprite.y);
+      // Update rotation arc position to follow piece
+      this.updateRotationArcPosition();
+
+      // Build group positions for broadcasting
+      let groupPositions: { pieceIndex: number; x: number; y: number }[] | undefined;
+      if (this.draggedLockGroup.length > 1) {
+        groupPositions = this.draggedLockGroup.map((idx) => {
+          const s = this.pieces.get(idx)!;
+          return { pieceIndex: idx, x: s.x, y: s.y };
+        });
+      }
+
+      this.onPieceMove?.(pieceIndex, sprite.x, sprite.y, groupPositions);
     });
 
     const handleDrop = () => {
@@ -754,9 +966,10 @@ export class Game {
       const inTray = this.pieceInTray.get(pieceIndex);
 
       this.isDragging = false;
+      this.hideRotationArc();
       sprite.cursor = 'grab';
       sprite.zIndex = 0;
-      sprite.filters = [];
+      this.applyPieceFilters(pieceIndex);
       this.boardContainer.zIndex = 0;
 
       // Reset z-index for all pieces in lock group
@@ -821,6 +1034,189 @@ export class Game {
     sprite.on('pointerupoutside', handleDrop);
   }
 
+  private showRotationArc(piece: Sprite) {
+    this.hideRotationArc();
+
+    const pieceIndex = (piece as any).pieceIndex;
+    const stencilPiece = this.stencil?.pieces[pieceIndex];
+    if (!stencilPiece) return;
+
+    const radius = Math.max(stencilPiece.bounds.w, stencilPiece.bounds.h) * 0.7;
+    this.arcRadius = radius;
+
+    const container = new Container();
+    container.zIndex = 1001;
+    container.eventMode = 'none';
+
+    // Draw full circle arc
+    const arc = new Graphics();
+    arc.circle(0, 0, radius);
+    arc.stroke({ width: 6, color: 0xffffff, alpha: 0.25 });
+    container.addChild(arc);
+
+    // Dot indicator (hidden until finger touches)
+    const dot = new Graphics();
+    dot.circle(0, 0, 14);
+    dot.fill({ color: 0xffffff, alpha: 0.7 });
+    dot.visible = false;
+    container.addChild(dot);
+    this.arcDot = dot;
+
+    // Add arc to stage in screen space so it works for both board and tray pieces
+    const pieceGlobal = piece.getGlobalPosition();
+    container.x = pieceGlobal.x;
+    container.y = pieceGlobal.y;
+    // Scale the arc to match the board/tray scale so it looks right
+    const parentScale = piece.parent?.worldTransform?.a ?? 1;
+    container.scale.set(Math.abs(parentScale));
+    this.app.stage.addChild(container);
+    this.rotationArcContainer = container;
+
+    // Setup canvas-level touch handlers for finger rotation
+    const canvas = this.app.canvas;
+
+    const getAngleFromTouch = (touch: Touch): number => {
+      const rect = canvas.getBoundingClientRect();
+      const screenX = touch.clientX - rect.left;
+      const screenY = touch.clientY - rect.top;
+      // Angle from piece screen position to finger screen position
+      const pg = piece.getGlobalPosition();
+      return Math.atan2(screenY - pg.y, screenX - pg.x);
+    };
+
+    // Store lock group offsets at rotation start for accurate group rotation
+    let groupStartOffsets: Map<number, { dist: number; angle: number; startRot: number }> = new Map();
+    let pieceStartRotation = 0;
+
+    this.arcTouchHandler = (e: TouchEvent) => {
+      // Only respond to finger touches, not pen
+      for (const touch of Array.from(e.changedTouches)) {
+        if ((touch as any).touchType === 'stylus') continue;
+
+        const angle = getAngleFromTouch(touch);
+        this.arcLastAngle = angle;
+        this.arcFingerRotating = true;
+        pieceStartRotation = piece.rotation;
+
+        // Snapshot lock group offsets
+        groupStartOffsets.clear();
+        const pi = (piece as any).pieceIndex;
+        const lockGroup = this.getPiecesInLockGroup(pi);
+        for (const gpi of lockGroup) {
+          if (gpi !== pi) {
+            const gs = this.pieces.get(gpi);
+            if (gs) {
+              const dx = gs.x - piece.x;
+              const dy = gs.y - piece.y;
+              groupStartOffsets.set(gpi, {
+                dist: Math.sqrt(dx * dx + dy * dy),
+                angle: Math.atan2(dy, dx),
+                startRot: gs.rotation,
+              });
+            }
+          }
+        }
+
+        // Show dot on arc
+        dot.visible = true;
+        dot.x = Math.cos(angle) * radius;
+        dot.y = Math.sin(angle) * radius;
+
+        this.onPieceGrab?.(pi);
+        break;
+      }
+    };
+
+    this.arcTouchMoveHandler = (e: TouchEvent) => {
+      if (!this.arcFingerRotating) return;
+
+      for (const touch of Array.from(e.changedTouches)) {
+        if ((touch as any).touchType === 'stylus') continue;
+
+        const angle = getAngleFromTouch(touch);
+
+        // Calculate delta with wrapping
+        let delta = angle - this.arcLastAngle;
+        if (delta > Math.PI) delta -= Math.PI * 2;
+        if (delta < -Math.PI) delta += Math.PI * 2;
+
+        piece.rotation += delta;
+        this.arcLastAngle = angle;
+
+        // Move dot on arc
+        dot.x = Math.cos(angle) * radius;
+        dot.y = Math.sin(angle) * radius;
+
+        // Rotate lock group
+        const totalDelta = piece.rotation - pieceStartRotation;
+        const pi = (piece as any).pieceIndex;
+        for (const [gpi, offset] of groupStartOffsets) {
+          const gs = this.pieces.get(gpi);
+          if (gs) {
+            const newAngle = offset.angle + totalDelta;
+            gs.x = piece.x + offset.dist * Math.cos(newAngle);
+            gs.y = piece.y + offset.dist * Math.sin(newAngle);
+            gs.rotation = offset.startRot + totalDelta;
+          }
+        }
+
+        this.onPieceRotate?.(pi, piece.rotation);
+        break;
+      }
+    };
+
+    this.arcTouchEndHandler = (e: TouchEvent) => {
+      if (!this.arcFingerRotating) return;
+
+      for (const touch of Array.from(e.changedTouches)) {
+        if ((touch as any).touchType === 'stylus') continue;
+
+        this.arcFingerRotating = false;
+        dot.visible = false;
+
+        // Drop piece for network sync
+        const pi = (piece as any).pieceIndex;
+        const inPanel = this.pieceInTray.get(pi) || false;
+        this.onPieceDrop?.(pi, piece.x, piece.y, piece.rotation, inPanel);
+        break;
+      }
+    };
+
+    this.arcActive = true;
+    canvas.addEventListener('touchstart', this.arcTouchHandler, { passive: false });
+    canvas.addEventListener('touchmove', this.arcTouchMoveHandler, { passive: false });
+    canvas.addEventListener('touchend', this.arcTouchEndHandler);
+    canvas.addEventListener('touchcancel', this.arcTouchEndHandler);
+  }
+
+  private hideRotationArc() {
+    if (this.rotationArcContainer) {
+      this.rotationArcContainer.destroy({ children: true });
+      this.rotationArcContainer = null;
+      this.arcDot = null;
+    }
+    this.arcActive = false;
+    if (this.arcTouchHandler) {
+      const canvas = this.app.canvas;
+      canvas.removeEventListener('touchstart', this.arcTouchHandler);
+      canvas.removeEventListener('touchmove', this.arcTouchMoveHandler!);
+      canvas.removeEventListener('touchend', this.arcTouchEndHandler!);
+      canvas.removeEventListener('touchcancel', this.arcTouchEndHandler!);
+      this.arcTouchHandler = null;
+      this.arcTouchMoveHandler = null;
+      this.arcTouchEndHandler = null;
+    }
+    this.arcFingerRotating = false;
+  }
+
+  private updateRotationArcPosition() {
+    if (this.rotationArcContainer && this.draggedPiece) {
+      const pg = this.draggedPiece.getGlobalPosition();
+      this.rotationArcContainer.x = pg.x;
+      this.rotationArcContainer.y = pg.y;
+    }
+  }
+
   private setupViewportControls() {
     const canvas = this.app.canvas;
 
@@ -852,8 +1248,7 @@ export class Game {
         // Smooth tray scroll
         this.targetTrayScrollX += e.deltaY;
         // Clamp target
-        const trayPieceCount = Array.from(this.pieceInTray.values()).filter((v) => v).length;
-        const maxScroll = Math.max(0, trayPieceCount * this.trayPieceSpacing - this.app.screen.width + this.trayPiecePadding * 2);
+        const maxScroll = this.getTrayMaxScroll();
         this.targetTrayScrollX = Math.max(0, Math.min(maxScroll, this.targetTrayScrollX));
       } else {
         // Smooth zoom toward cursor
@@ -951,7 +1346,22 @@ export class Game {
         this.applyBoardTransform();
       } else if (this.isRotatingBoard) {
         const dx = e.movementX;
-        this.boardTransform.rotation += dx * 0.005;
+        const dy = e.movementY;
+        const rotDelta = (dx - dy) * 0.005;
+
+        // Get the local (world) position under the rotation pivot (where user right-clicked)
+        const pivotLocal = this.boardContainer.toLocal(new Point(this.panStart.x, this.panStart.y));
+
+        // Apply rotation
+        this.boardTransform.rotation += rotDelta;
+
+        // Adjust translation so the pivot point stays under the cursor
+        const cos = Math.cos(this.boardTransform.rotation);
+        const sin = Math.sin(this.boardTransform.rotation);
+        const s = this.boardTransform.scale;
+        this.boardTransform.x = this.panStart.x - (pivotLocal.x * cos - pivotLocal.y * sin) * s;
+        this.boardTransform.y = this.panStart.y - (pivotLocal.x * sin + pivotLocal.y * cos) * s;
+
         this.applyBoardTransform();
       } else if (this.isRotatingPiece && this.rotatingPiece) {
         const dx = e.movementX;
@@ -1091,9 +1501,13 @@ export class Game {
     // Update scale
     this.boardTransform.scale = newScale;
 
-    // Adjust position so worldPos stays under cursor after scaling
-    this.boardTransform.x = screenX - worldPos.x * newScale;
-    this.boardTransform.y = screenY - worldPos.y * newScale;
+    // Adjust position so worldPos stays under cursor after scaling (accounting for rotation)
+    const cos = Math.cos(this.boardTransform.rotation);
+    const sin = Math.sin(this.boardTransform.rotation);
+    const scaledX = worldPos.x * newScale;
+    const scaledY = worldPos.y * newScale;
+    this.boardTransform.x = screenX - (scaledX * cos - scaledY * sin);
+    this.boardTransform.y = screenY - (scaledX * sin + scaledY * cos);
 
     this.applyBoardTransform();
 
@@ -1111,15 +1525,24 @@ export class Game {
     // Compute world position under cursor using current transform
     const worldPos = this.boardContainer.toLocal(new Point(screenX, screenY));
 
-    // Set targets - the ticker loop will lerp toward these
+    // Set targets - the ticker loop will lerp toward these (accounting for rotation)
     this.targetScale = newScale;
-    this.targetBoardX = screenX - worldPos.x * newScale;
-    this.targetBoardY = screenY - worldPos.y * newScale;
+    const cos = Math.cos(this.boardTransform.rotation);
+    const sin = Math.sin(this.boardTransform.rotation);
+    const scaledX = worldPos.x * newScale;
+    const scaledY = worldPos.y * newScale;
+    this.targetBoardX = screenX - (scaledX * cos - scaledY * sin);
+    this.targetBoardY = screenY - (scaledX * sin + scaledY * cos);
+  }
+
+  private getTrayMaxScroll(): number {
+    const trayPieceCount = Array.from(this.pieceInTray.values()).filter((v) => v).length;
+    const trayScale = this.calculateTrayScale();
+    return Math.max(0, (trayPieceCount * this.trayPieceSpacing + this.trayPiecePadding * 2) * trayScale - this.app.screen.width);
   }
 
   private clampTrayScroll() {
-    const trayPieceCount = Array.from(this.pieceInTray.values()).filter((v) => v).length;
-    const maxScroll = Math.max(0, trayPieceCount * this.trayPieceSpacing - this.app.screen.width + this.trayPiecePadding * 2);
+    const maxScroll = this.getTrayMaxScroll();
     this.trayScrollX = Math.max(0, Math.min(maxScroll, this.trayScrollX));
   }
 
@@ -1135,6 +1558,34 @@ export class Game {
   zoomBoard(centerX: number, centerY: number, scaleDelta: number) {
     if (this.isInTray(centerY)) return;
     this.zoomAtPoint(centerX, centerY, scaleDelta);
+  }
+
+  zoomBoardTo(centerX: number, centerY: number, absoluteScale: number) {
+    if (this.isInTray(centerY)) return;
+    const clamped = Math.max(0.25, Math.min(4, absoluteScale));
+    const factor = clamped / this.boardTransform.scale;
+    if (Math.abs(factor - 1) > 0.0001) {
+      this.zoomAtPoint(centerX, centerY, factor);
+    }
+  }
+
+  getBoardScale(): number {
+    return this.boardTransform.scale;
+  }
+
+  getBoardTransform() {
+    return { ...this.boardTransform };
+  }
+
+  setBoardTransform(x: number, y: number, scale: number, rotation: number) {
+    this.boardTransform.x = x;
+    this.boardTransform.y = y;
+    this.boardTransform.scale = scale;
+    this.boardTransform.rotation = rotation;
+    this.applyBoardTransform();
+    this.targetScale = scale;
+    this.targetBoardX = x;
+    this.targetBoardY = y;
   }
 
   // Called by InputManager for mobile pan
@@ -1153,6 +1604,48 @@ export class Game {
   }
 
   // Called by InputManager for mobile piece rotation
+  // Rotate piece around a screen-space center (finger centroid)
+  rotatePieceAroundScreen(angleDelta: number, screenCenterX: number, screenCenterY: number) {
+    const piece = this.rotatingPiece || this.draggedPiece;
+    if (!piece) return;
+
+    const pieceIndex = (piece as any).pieceIndex;
+    const isRotating = !!this.rotatingPiece;
+    const lockGroup = isRotating ? this.rotatingLockGroup : this.draggedLockGroup;
+
+    // Convert screen center to board-local coordinates
+    const boardCenter = this.boardContainer.toLocal({ x: screenCenterX, y: screenCenterY });
+
+    const cos = Math.cos(angleDelta);
+    const sin = Math.sin(angleDelta);
+
+    // Rotate each piece in the lock group around the board-space center
+    for (const gpi of lockGroup) {
+      const s = this.pieces.get(gpi);
+      if (!s) continue;
+
+      const dx = s.x - boardCenter.x;
+      const dy = s.y - boardCenter.y;
+      s.x = boardCenter.x + dx * cos - dy * sin;
+      s.y = boardCenter.y + dx * sin + dy * cos;
+      s.rotation += angleDelta;
+    }
+
+    // Update rotation group offsets so resumeDrag works correctly
+    for (const gpi of lockGroup) {
+      if (gpi !== pieceIndex) {
+        const offset = this.rotationGroupOffsets.get(gpi);
+        const gs = this.pieces.get(gpi);
+        if (offset && gs) {
+          offset.x = gs.x - piece.x;
+          offset.y = gs.y - piece.y;
+        }
+      }
+    }
+
+    this.onPieceRotate?.(pieceIndex, piece.rotation);
+  }
+
   rotatePiece(angleDelta: number) {
     // Use rotatingPiece if set (touch rotation), otherwise draggedPiece
     const piece = this.rotatingPiece || this.draggedPiece;
@@ -1188,6 +1681,146 @@ export class Game {
 
       this.onPieceRotate?.(pieceIndex, piece.rotation);
     }
+  }
+
+  // Called by InputManager for moving a piece during touch gestures
+  movePiece(screenDx: number, screenDy: number) {
+    // Use rotating piece or dragged piece
+    const piece = this.rotatingPiece || this.draggedPiece;
+    if (!piece) return;
+
+    const isRotating = !!this.rotatingPiece;
+    const lockGroup = isRotating ? this.rotatingLockGroup : this.draggedLockGroup;
+
+    // Convert screen-space delta to board-space delta (account for board rotation and scale)
+    const cos = Math.cos(-this.boardTransform.rotation);
+    const sin = Math.sin(-this.boardTransform.rotation);
+    const scale = this.boardTransform.scale;
+    const boardDx = (screenDx * cos - screenDy * sin) / scale;
+    const boardDy = (screenDx * sin + screenDy * cos) / scale;
+
+    const pieceIndex = (piece as any).pieceIndex;
+
+    // Move the piece and all lock group members
+    piece.x += boardDx;
+    piece.y += boardDy;
+
+    for (const groupPieceIndex of lockGroup) {
+      if (groupPieceIndex !== pieceIndex) {
+        const groupSprite = this.pieces.get(groupPieceIndex);
+        if (groupSprite) {
+          groupSprite.x += boardDx;
+          groupSprite.y += boardDy;
+        }
+      }
+    }
+
+    // Broadcast movement
+    this.onPieceMove?.(pieceIndex, piece.x, piece.y,
+      lockGroup.length > 1
+        ? lockGroup.map(idx => {
+            const s = this.pieces.get(idx)!;
+            return { pieceIndex: idx, x: s.x, y: s.y };
+          })
+        : undefined
+    );
+  }
+
+  // Check if the user is currently dragging a piece
+  isDraggingPiece(): boolean {
+    return this.isDragging;
+  }
+
+  // End a resumed drag (drop the piece where it is)
+  endDrag() {
+    if (!this.isDragging || !this.draggedPiece) return;
+    this.hideRotationArc();
+
+    const sprite = this.draggedPiece;
+    const pieceIndex = (sprite as any).pieceIndex;
+
+    sprite.cursor = 'grab';
+    sprite.zIndex = 0;
+    this.applyPieceFilters(pieceIndex);
+    this.boardContainer.zIndex = 0;
+
+    for (const groupPieceIndex of this.draggedLockGroup) {
+      const groupSprite = this.pieces.get(groupPieceIndex);
+      if (groupSprite && groupPieceIndex !== pieceIndex) {
+        groupSprite.zIndex = 0;
+      }
+    }
+
+    const inPanel = this.pieceInTray.get(pieceIndex) || false;
+    this.onPieceDrop?.(pieceIndex, sprite.x, sprite.y, sprite.rotation, inPanel);
+
+    this.isDragging = false;
+    this.draggedPiece = null;
+    this.draggedLockGroup = [];
+    this.lockGroupOffsets.clear();
+  }
+
+  // Resume dragging a piece after two-finger rotation ends
+  resumeDrag(pieceIndex: number, screenX: number, screenY: number) {
+    const sprite = this.pieces.get(pieceIndex);
+    if (!sprite) return;
+
+    this.isDragging = true;
+    this.draggedPiece = sprite;
+    this.dragStartedInTray = this.pieceInTray.get(pieceIndex) || false;
+    sprite.cursor = 'grabbing';
+    sprite.zIndex = 1000;
+    this.boardContainer.zIndex = 10;
+
+    // Compute drag offset so piece doesn't jump to cursor
+    const container = this.dragStartedInTray ? this.trayPiecesContainer : this.boardContainer;
+    const localPos = container.toLocal(new Point(screenX, screenY));
+    this.dragOffset.x = localPos.x - sprite.x;
+    this.dragOffset.y = localPos.y - sprite.y;
+
+    // Rebuild lock group offsets
+    this.draggedLockGroup = this.getPiecesInLockGroup(pieceIndex);
+    this.lockGroupOffsets.clear();
+    for (const groupPieceIndex of this.draggedLockGroup) {
+      const groupSprite = this.pieces.get(groupPieceIndex);
+      if (groupSprite && groupPieceIndex !== pieceIndex) {
+        this.lockGroupOffsets.set(groupPieceIndex, {
+          x: groupSprite.x - sprite.x,
+          y: groupSprite.y - sprite.y,
+        });
+        groupSprite.zIndex = 1000;
+      }
+    }
+
+    // Re-grab for network sync
+    this.onPieceGrab?.(pieceIndex);
+  }
+
+  // Cancel an active piece drag (used when transitioning to two-finger rotation)
+  // Returns the pieceIndex that was being dragged, or null
+  cancelDrag(): number | null {
+    if (!this.isDragging || !this.draggedPiece) return null;
+    this.hideRotationArc();
+    const pieceIndex = (this.draggedPiece as any).pieceIndex;
+
+    this.draggedPiece.cursor = 'grab';
+    this.draggedPiece.zIndex = 0;
+    this.applyPieceFilters(pieceIndex);
+    this.boardContainer.zIndex = 0;
+
+    // Reset z-index for all pieces in lock group
+    for (const groupPieceIndex of this.draggedLockGroup) {
+      if (groupPieceIndex !== pieceIndex) {
+        const groupSprite = this.pieces.get(groupPieceIndex);
+        if (groupSprite) groupSprite.zIndex = 0;
+      }
+    }
+
+    this.isDragging = false;
+    this.draggedPiece = null;
+    this.draggedLockGroup = [];
+    this.lockGroupOffsets.clear();
+    return pieceIndex;
   }
 
   // Check if there's a piece at screen coordinates
@@ -1232,42 +1865,109 @@ export class Game {
     return false;
   }
 
-  // End touch-based piece rotation
-  endTouchPieceRotation() {
-    if (this.rotatingPiece) {
-      const pieceIndex = (this.rotatingPiece as any).pieceIndex;
-      this.rotatingPiece.zIndex = 0;
+  // Start touch-based piece rotation by pieceIndex (when we already know which piece)
+  startTouchPieceRotationByIndex(pieceIndex: number): boolean {
+    const piece = this.pieces.get(pieceIndex);
+    if (!piece) return false;
 
-      // Reset z-index for all pieces in rotating lock group
-      for (const groupPieceIndex of this.rotatingLockGroup) {
-        const groupSprite = this.pieces.get(groupPieceIndex);
-        if (groupSprite && groupPieceIndex !== pieceIndex) {
-          groupSprite.zIndex = 0;
-        }
+    this.rotatingPiece = piece;
+    piece.zIndex = 1000;
+
+    this.rotatingLockGroup = this.getPiecesInLockGroup(pieceIndex);
+    this.rotationGroupOffsets.clear();
+
+    for (const groupPieceIndex of this.rotatingLockGroup) {
+      const groupSprite = this.pieces.get(groupPieceIndex);
+      if (groupSprite && groupPieceIndex !== pieceIndex) {
+        const dx = groupSprite.x - piece.x;
+        const dy = groupSprite.y - piece.y;
+        this.rotationGroupOffsets.set(groupPieceIndex, {
+          x: dx,
+          y: dy,
+          angle: Math.atan2(dy, dx),
+        });
+        groupSprite.zIndex = 1000;
       }
-
-      // Drop the piece for network sync
-      const inPanel = this.pieceInTray.get(pieceIndex) || false;
-      this.onPieceDrop?.(pieceIndex, this.rotatingPiece.x, this.rotatingPiece.y, this.rotatingPiece.rotation, inPanel);
-      this.rotatingPiece = null;
-
-      // Clear rotation lock group state
-      this.rotatingLockGroup = [];
-      this.rotationGroupOffsets.clear();
     }
+
+    // Piece was already grabbed during the drag, no need to re-grab
+    return true;
+  }
+
+  // End touch-based piece rotation. Returns pieceIndex if a piece was being rotated.
+  endTouchPieceRotation(): number | null {
+    if (!this.rotatingPiece) return null;
+
+    const pieceIndex = (this.rotatingPiece as any).pieceIndex;
+    this.rotatingPiece.zIndex = 0;
+
+    // Reset z-index for all pieces in rotating lock group
+    for (const groupPieceIndex of this.rotatingLockGroup) {
+      const groupSprite = this.pieces.get(groupPieceIndex);
+      if (groupSprite && groupPieceIndex !== pieceIndex) {
+        groupSprite.zIndex = 0;
+      }
+    }
+
+    // Drop the piece for network sync
+    const inPanel = this.pieceInTray.get(pieceIndex) || false;
+    this.onPieceDrop?.(pieceIndex, this.rotatingPiece.x, this.rotatingPiece.y, this.rotatingPiece.rotation, inPanel);
+    this.rotatingPiece = null;
+
+    // Clear rotation lock group state
+    this.rotatingLockGroup = [];
+    this.rotationGroupOffsets.clear();
+
+    return pieceIndex;
+  }
+
+  // Tray toggle
+  toggleTray() {
+    this.trayVisible = !this.trayVisible;
+    this.targetTrayY = this.trayVisible ? 0 : this.trayHeight;
+    this.trayToggleLabel.text = this.trayVisible ? '\u25BC' : '\u25B2';
+    this.onTrayToggle?.(this.trayVisible);
+  }
+
+  isTrayVisible(): boolean {
+    return this.trayVisible;
   }
 
   // Public API for socket events
   setHandlers(handlers: {
     onPieceGrab: (pieceIndex: number) => void;
-    onPieceMove: (pieceIndex: number, x: number, y: number) => void;
+    onPieceMove: (pieceIndex: number, x: number, y: number, groupPositions?: { pieceIndex: number; x: number; y: number }[]) => void;
     onPieceDrop: (pieceIndex: number, x: number, y: number, rotation: number, inPanel: boolean) => void;
     onPieceRotate?: (pieceIndex: number, rotation: number) => void;
+    onTrayShuffle?: (order: number[]) => void;
+    onProgressUpdate?: (placed: number, total: number) => void;
+    onTrayToggle?: (visible: boolean) => void;
   }) {
     this.onPieceGrab = handlers.onPieceGrab;
     this.onPieceMove = handlers.onPieceMove;
     this.onPieceDrop = handlers.onPieceDrop;
     this.onPieceRotate = handlers.onPieceRotate;
+    this.onTrayShuffle = handlers.onTrayShuffle;
+    this.onProgressUpdate = handlers.onProgressUpdate;
+    this.onTrayToggle = handlers.onTrayToggle;
+  }
+
+  raisePieces(pieceIndices: number[]) {
+    for (const idx of pieceIndices) {
+      const sprite = this.pieces.get(idx);
+      if (sprite && sprite !== this.draggedPiece) {
+        sprite.zIndex = 999;
+      }
+    }
+  }
+
+  lowerPieces(pieceIndices: number[]) {
+    for (const idx of pieceIndices) {
+      const sprite = this.pieces.get(idx);
+      if (sprite && sprite !== this.draggedPiece) {
+        sprite.zIndex = 0;
+      }
+    }
   }
 
   updatePiecePosition(pieceIndex: number, x: number, y: number) {
@@ -1275,6 +1975,21 @@ export class Game {
     if (sprite && sprite !== this.draggedPiece) {
       sprite.x = x;
       sprite.y = y;
+    }
+  }
+
+  /**
+   * Apply exact positions for all pieces in a lock group (from server).
+   * This is the authoritative way to sync group positions.
+   */
+  applyGroupPositions(positions: { pieceIndex: number; x: number; y: number; rotation: number }[]) {
+    for (const pos of positions) {
+      const sprite = this.pieces.get(pos.pieceIndex);
+      if (sprite && sprite !== this.draggedPiece) {
+        sprite.x = pos.x;
+        sprite.y = pos.y;
+        sprite.rotation = pos.rotation;
+      }
     }
   }
 
@@ -1301,6 +2016,55 @@ export class Game {
     this.updateLockGroup(lockGroup, groupId);
 
     console.log(`[lockgroup] Updated lock group ${groupId}:`, lockGroup);
+  }
+
+  /**
+   * Play a shockwave effect centered on the given lock group pieces
+   */
+  playSnapShockwave(lockGroup: number[]) {
+    if (lockGroup.length === 0) return;
+
+    // Compute centroid of the lock group pieces in board space
+    let cx = 0, cy = 0, count = 0;
+    for (const pieceIndex of lockGroup) {
+      const sprite = this.pieces.get(pieceIndex);
+      if (sprite && !this.pieceInTray.get(pieceIndex)) {
+        cx += sprite.x;
+        cy += sprite.y;
+        count++;
+      }
+    }
+    if (count === 0) return;
+    cx /= count;
+    cy /= count;
+
+    // Convert board-local centroid to screen coordinates
+    const screenPos = this.boardContainer.toGlobal(new Point(cx, cy));
+
+    const shockwave = new ShockwaveFilter({
+      center: { x: screenPos.x, y: screenPos.y },
+      speed: 400,
+      amplitude: 15,
+      wavelength: 120,
+      brightness: 1.2,
+      radius: -1,
+      time: 0,
+    });
+
+    // Add to boardContainer filters
+    const existing = (this.boardContainer.filters as Filter[] | null) ?? [];
+    this.boardContainer.filters = [...existing, shockwave];
+
+    const ticker = this.app.ticker;
+    const onTick = () => {
+      shockwave.time += ticker.deltaMS / 1000;
+      if (shockwave.time > 0.8) {
+        ticker.remove(onTick);
+        const filters = (this.boardContainer.filters as Filter[] | null) ?? [];
+        this.boardContainer.filters = filters.filter(f => f !== shockwave);
+      }
+    };
+    ticker.add(onTick);
   }
 
   /**
@@ -1339,6 +2103,7 @@ export class Game {
         this.animatePieceScale(pieceIndex, 1.0, 250);
 
         console.log('[sync] Moved piece', pieceIndex, 'to tray at order', panelOrder);
+        this.redistributeTrayPieces();
       }
     } else {
       // Move to board
@@ -1354,6 +2119,7 @@ export class Game {
         this.animatePieceScale(pieceIndex, 1.0, 250);
 
         console.log('[sync] Moved piece', pieceIndex, 'to board');
+        this.redistributeTrayPieces();
       }
     }
   }

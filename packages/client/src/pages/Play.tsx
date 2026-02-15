@@ -10,7 +10,7 @@ export function Play() {
   }
 
   return (
-    <div style={{ width: '100vw', height: '100vh', overflow: 'hidden' }}>
+    <div style={{ width: '100dvw', height: '100dvh', overflow: 'hidden', position: 'fixed', inset: 0 }}>
       <PuzzleCanvas gameSlug={slug} />
     </div>
   );

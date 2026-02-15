@@ -4,6 +4,12 @@ import { Server } from 'socket.io';
 import type { ServerToClientEvents, ClientToServerEvents } from '@mp-puzzler/shared';
 import { registerSocketHandlers } from './handlers.js';
 
+let ioInstance: Server<ClientToServerEvents, ServerToClientEvents> | null = null;
+
+export function getIO() {
+  return ioInstance!;
+}
+
 export function createSocketServer(httpServer: HttpServer) {
   const io = new Server<ClientToServerEvents, ServerToClientEvents>(httpServer, {
     cors: {
@@ -12,6 +18,7 @@ export function createSocketServer(httpServer: HttpServer) {
     },
   });
 
+  ioInstance = io;
   registerSocketHandlers(io);
 
   return io;

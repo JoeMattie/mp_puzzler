@@ -4,6 +4,7 @@ import { z } from 'zod';
 export const createGameSchema = z.object({
   imageId: z.string().uuid(),
   pieceCount: z.union([
+    z.literal(6),  // Quick debug
     z.literal(25), // Debug mode
     z.number().int().min(200).max(900)
   ]),
